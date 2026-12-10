@@ -13,7 +13,49 @@ type TraceTransaction struct {
 	Failed      bool    `json:"failed"`
 	ReturnValue *string `json:"returnValue"`
 
+	// PrecompilesTraced is set by a tracer that fills StructLog.Precompile on every call into a
+	// precompile of the active fork, so callers need not guess precompiles from their addresses.
+	PrecompilesTraced bool `json:"precompilesTraced,omitempty"`
+
 	Structlogs []StructLog
+}
+
+// modexpAddress is the modexp precompile (EIP-198).
+var modexpAddress = Address{19: 0x05}
+
+// MaxKeptPrecompileInput is the most input bytes KeepPrecompileInput keeps: 96 bytes of lengths
+// and up to 1024 bytes each of base, exponent and modulus, the most modexp reads from Osaka
+// (EIP-7823).
+const MaxKeptPrecompileInput = 96 + 3*1024
+
+// PrecompileCall is a CALL-family opcode's call into a precompile.
+type PrecompileCall struct {
+	// Success is false when the precompile failed (invalid input, out of gas) or the call
+	// failed before it ran (call depth, insufficient balance).
+	Success bool `json:"success"`
+
+	// GasUsed is the gas the precompile consumed: all the gas it was given when it failed.
+	GasUsed uint64 `json:"gasUsed"`
+
+	// InputSize is the length of the call's input in bytes.
+	InputSize uint32 `json:"inputSize"`
+
+	// Input is the call's input as KeepPrecompileInput keeps it, nil when it keeps none.
+	Input []byte `json:"input,omitempty"`
+}
+
+// KeepPrecompileInput returns a copy of the part of a call's input to precompile addr that is
+// stored: the first MaxKeptPrecompileInput bytes of a modexp (0x05) call's input, non-nil even
+// when the input is empty, and nil for every other precompile.
+func KeepPrecompileInput(addr Address, input []byte) []byte {
+	if addr != modexpAddress {
+		return nil
+	}
+
+	kept := make([]byte, min(len(input), MaxKeptPrecompileInput))
+	copy(kept, input)
+
+	return kept
 }
 
 // StructLog represents a single EVM opcode execution trace entry.
@@ -80,4 +122,9 @@ type StructLog struct {
 	// ExtCodeCopySize is the size parameter for EXTCODECOPY opcodes.
 	// Used to compute the copy cost component for cold access detection.
 	ExtCodeCopySize uint32 `json:"extCodeCopySize,omitempty"`
+
+	// Precompile is the call this CALL-family opcode made into a precompile of the active fork.
+	// In embedded mode: set by the tracer, nil for calls into anything else.
+	// In RPC mode: nil.
+	Precompile *PrecompileCall `json:"precompile,omitempty"`
 }

@@ -33,6 +33,9 @@ type CallFrameRow struct {
 	MemWordsSqSumAfter  uint64
 	MemExpansionGas     uint64 // SUM(memory_expansion_gas) — exact per-opcode memory expansion cost
 	ColdAccessCount     uint64
+
+	// Precompile is the call a precompile frame's summary row stands for (nil for other rows).
+	Precompile *execution.PrecompileCall
 }
 
 // OpcodeStats tracks gas and count for a specific opcode within a frame.
@@ -67,6 +70,7 @@ type FrameAccumulator struct {
 	TargetAddress    *string
 	CallType         string
 	Depth            uint32
+	Precompile       *execution.PrecompileCall // Synthetic precompile frames only
 
 	// Per-opcode tracking
 	OpcodeStats map[string]*OpcodeStats // opcode -> stats
@@ -123,6 +127,7 @@ func (fa *FrameAggregator) ProcessStructlog(
 			FirstOpcodeIndex: uint32(index), //nolint:gosec // index is bounded
 			FirstGas:         sl.Gas,
 			Depth:            uint32(sl.Depth), //nolint:gosec // depth is bounded by EVM
+			Precompile:       sl.Precompile,
 			OpcodeStats:      make(map[string]*OpcodeStats),
 		}
 
@@ -293,6 +298,7 @@ func (fa *FrameAggregator) Finalize(trace *execution.TraceTransaction, intrinsic
 			GasCumulative:     gasCumulative[frameID],
 			MinDepth:          depth, // For summary row, min/max depth = frame depth
 			MaxDepth:          depth,
+			Precompile:        acc.Precompile,
 		}
 
 		// Root frame: compute gas refund and intrinsic gas

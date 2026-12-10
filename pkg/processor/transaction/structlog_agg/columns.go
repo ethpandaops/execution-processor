@@ -1,9 +1,12 @@
 package structlog_agg
 
 import (
+	"encoding/hex"
 	"time"
 
 	"github.com/ClickHouse/ch-go/proto"
+
+	"github.com/ethpandaops/execution-processor/pkg/ethereum/execution"
 )
 
 // ClickHouseTime wraps time.Time for ClickHouse DateTime formatting.
@@ -46,17 +49,23 @@ type Columns struct {
 	MemWordsSqSumAfter  proto.ColUInt64
 	MemExpansionGas     proto.ColUInt64
 	ColdAccessCount     proto.ColUInt64
+	PrecompileSuccess   *proto.ColNullable[bool]
+	PrecompileInputSize *proto.ColNullable[uint32]
+	PrecompileInput     *proto.ColNullable[string]
 	MetaNetworkName     proto.ColStr
 }
 
 // NewColumns creates a new Columns instance with all columns initialized.
 func NewColumns() *Columns {
 	return &Columns{
-		ParentCallFrameID: new(proto.ColUInt32).Nullable(),
-		CallFramePath:     new(proto.ColUInt32).Array(),
-		TargetAddress:     new(proto.ColStr).Nullable(),
-		GasRefund:         new(proto.ColUInt64).Nullable(),
-		IntrinsicGas:      new(proto.ColUInt64).Nullable(),
+		ParentCallFrameID:   new(proto.ColUInt32).Nullable(),
+		CallFramePath:       new(proto.ColUInt32).Array(),
+		TargetAddress:       new(proto.ColStr).Nullable(),
+		GasRefund:           new(proto.ColUInt64).Nullable(),
+		IntrinsicGas:        new(proto.ColUInt64).Nullable(),
+		PrecompileSuccess:   new(proto.ColBool).Nullable(),
+		PrecompileInputSize: new(proto.ColUInt32).Nullable(),
+		PrecompileInput:     new(proto.ColStr).Nullable(),
 	}
 }
 
@@ -87,6 +96,7 @@ func (c *Columns) Append(
 	memWordsSqSumAfter uint64,
 	memExpansionGas uint64,
 	coldAccessCount uint64,
+	precompile *execution.PrecompileCall,
 	network string,
 ) {
 	c.UpdatedDateTime.Append(updatedDateTime)
@@ -114,6 +124,7 @@ func (c *Columns) Append(
 	c.MemWordsSqSumAfter.Append(memWordsSqSumAfter)
 	c.MemExpansionGas.Append(memExpansionGas)
 	c.ColdAccessCount.Append(coldAccessCount)
+	c.appendPrecompile(precompile)
 	c.MetaNetworkName.Append(network)
 }
 
@@ -144,6 +155,9 @@ func (c *Columns) Reset() {
 	c.MemWordsSqSumAfter.Reset()
 	c.MemExpansionGas.Reset()
 	c.ColdAccessCount.Reset()
+	c.PrecompileSuccess.Reset()
+	c.PrecompileInputSize.Reset()
+	c.PrecompileInput.Reset()
 	c.MetaNetworkName.Reset()
 }
 
@@ -175,6 +189,9 @@ func (c *Columns) Input() proto.Input {
 		{Name: "memory_words_sq_sum_after", Data: &c.MemWordsSqSumAfter},
 		{Name: "memory_expansion_gas", Data: &c.MemExpansionGas},
 		{Name: "cold_access_count", Data: &c.ColdAccessCount},
+		{Name: "precompile_success", Data: c.PrecompileSuccess},
+		{Name: "precompile_input_size", Data: c.PrecompileInputSize},
+		{Name: "precompile_input", Data: c.PrecompileInput},
 		{Name: "meta_network_name", Data: &c.MetaNetworkName},
 	}
 }
@@ -182,6 +199,26 @@ func (c *Columns) Input() proto.Input {
 // Rows returns the number of rows in the columns.
 func (c *Columns) Rows() int {
 	return c.BlockNumber.Rows()
+}
+
+// appendPrecompile appends a precompile call's columns, NULL when there is no call or it kept no input.
+func (c *Columns) appendPrecompile(call *execution.PrecompileCall) {
+	if call == nil {
+		c.PrecompileSuccess.Append(proto.Null[bool]())
+		c.PrecompileInputSize.Append(proto.Null[uint32]())
+		c.PrecompileInput.Append(proto.Null[string]())
+
+		return
+	}
+
+	c.PrecompileSuccess.Append(proto.NewNullable(call.Success))
+	c.PrecompileInputSize.Append(proto.NewNullable(call.InputSize))
+
+	if call.Input == nil {
+		c.PrecompileInput.Append(proto.Null[string]())
+	} else {
+		c.PrecompileInput.Append(proto.NewNullable("0x" + hex.EncodeToString(call.Input)))
+	}
 }
 
 // nullableStr converts a *string to proto.Nullable[string].

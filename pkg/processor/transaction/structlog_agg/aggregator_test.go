@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ClickHouse/ch-go/proto"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -1013,6 +1014,7 @@ func TestColumns_ResourceGasFields(t *testing.T) {
 		0, nil, []uint32{0}, 0, nil, "", "SLOAD",
 		1, 0, 2100, 2100, 0, 0, 0, nil,
 		10, 20, 100, 400, 0, 3, // resource gas fields
+		nil,
 		"mainnet",
 	)
 
@@ -1029,6 +1031,7 @@ func TestColumns_ResourceGasFields(t *testing.T) {
 		1, nil, []uint32{0, 1}, 1, nil, "CALL", "MSTORE",
 		2, 0, 6, 6, 1, 1, 0, nil,
 		5, 8, 25, 64, 0, 0,
+		nil,
 		"mainnet",
 	)
 
@@ -1066,4 +1069,116 @@ func TestColumns_InputContainsResourceGasFields(t *testing.T) {
 	for _, name := range expectedNames {
 		assert.True(t, inputNames[name], "Input() should contain column %q", name)
 	}
+}
+
+type precompileTestTx struct {
+	execution.Transaction
+}
+
+func (precompileTestTx) To() *execution.Address              { return &execution.Address{19: 0x01} }
+func (precompileTestTx) Data() []byte                        { return nil }
+func (precompileTestTx) AccessList() []execution.AccessTuple { return nil }
+func (precompileTestTx) AuthorizationCount() int             { return 0 }
+
+func addrPtr(s string) *string { return &s }
+
+func TestBuildCallFrames_TracedPrecompileCalls(t *testing.T) {
+	// A tracer that traces precompiles decides which calls reached one: 0x100 before Osaka is an
+	// empty account, so its call keeps all its gas. A failed precompile call consumes the gas it
+	// was given and its frame records the failure.
+	failed := &execution.PrecompileCall{Success: false, GasUsed: 3200, InputSize: 7}
+	trace := &execution.TraceTransaction{
+		PrecompilesTraced: true,
+		Structlogs: []execution.StructLog{
+			{Op: "PUSH1", Depth: 1, Gas: 10000, GasCost: 3, GasUsed: 3},
+			{Op: "STATICCALL", Depth: 1, Gas: 9997, GasCost: 100, GasUsed: 3300, CallToAddress: addrPtr("0x0000000000000000000000000000000000000008"), Precompile: failed},
+			{Op: "STATICCALL", Depth: 1, Gas: 6697, GasCost: 100, GasUsed: 100, CallToAddress: addrPtr("0x0000000000000000000000000000000000000100")},
+			{Op: "STOP", Depth: 1, Gas: 6597},
+		},
+	}
+
+	frames := (&Processor{}).buildCallFrames(trace, precompileTestTx{})
+
+	pairing := getSummaryRow(frames, 1)
+	require.NotNil(t, pairing)
+	assert.Same(t, failed, pairing.Precompile)
+	assert.Equal(t, uint64(3200), pairing.Gas)
+
+	empty := getSummaryRow(frames, 2)
+	require.NotNil(t, empty)
+	assert.Nil(t, empty.Precompile)
+	assert.Equal(t, uint64(0), empty.Gas)
+
+	call := getOpcodeRow(frames, 0, "STATICCALL")
+	require.NotNil(t, call)
+	assert.Equal(t, uint64(200), call.Gas, "100 of overhead for each call")
+
+	for _, row := range frames {
+		if row.CallFrameID != 1 {
+			assert.Nil(t, row.Precompile, "frame %d %s", row.CallFrameID, row.Operation)
+		}
+	}
+}
+
+func TestBuildCallFrames_RPCPrecompileCalls(t *testing.T) {
+	// RPC traces carry stacks: the input size is the CALL's argsLength, which sits one slot deeper
+	// for CALL than for STATICCALL, and the outcome is the value the call pushed.
+	stack := func(items ...string) *[]string { return &items }
+	trace := &execution.TraceTransaction{
+		Structlogs: []execution.StructLog{
+			{Op: "PUSH1", Depth: 1, Gas: 20000, GasCost: 3, Stack: stack()},
+			// retLength, retOffset, argsLength, argsOffset, addr, gas
+			{Op: "STATICCALL", Depth: 1, Gas: 19997, GasCost: 100, Stack: stack("0x20", "0x0", "0x7", "0x80", "0x8", "0xffff")},
+			{Op: "POP", Depth: 1, Gas: 16797, GasCost: 2, Stack: stack("0x0")},
+			// retLength, retOffset, argsLength, argsOffset, value, addr, gas
+			{Op: "CALL", Depth: 1, Gas: 16795, GasCost: 100, Stack: stack("0x0", "0x20", "0x0", "0xc0", "0x44", "0x0", "0x5", "0xffff")},
+			{Op: "STOP", Depth: 1, Gas: 16395, GasCost: 0, Stack: stack("0x0", "0x1")},
+		},
+	}
+
+	frames := (&Processor{}).buildCallFrames(trace, precompileTestTx{})
+
+	pairing := getSummaryRow(frames, 1)
+	require.NotNil(t, pairing)
+	require.NotNil(t, pairing.Precompile)
+	assert.Equal(t, execution.PrecompileCall{Success: false, GasUsed: 3100, InputSize: 7}, *pairing.Precompile)
+
+	modexp := getSummaryRow(frames, 2)
+	require.NotNil(t, modexp)
+	require.NotNil(t, modexp.Precompile)
+	assert.Equal(t, execution.PrecompileCall{Success: true, GasUsed: 300, InputSize: 0xc0}, *modexp.Precompile)
+}
+
+func TestColumns_PrecompileFields(t *testing.T) {
+	cols := NewColumns()
+	now := time.Now()
+
+	for _, call := range []*execution.PrecompileCall{
+		nil,
+		{Success: false, GasUsed: 10, InputSize: 128},
+		{Success: true, GasUsed: 200, InputSize: 0, Input: []byte{}},
+		{Success: true, GasUsed: 200, InputSize: 3, Input: []byte{0x00, 0xab, 0x10}},
+	} {
+		cols.Append(now, 1, "0xabc", 0, 1, nil, []uint32{0, 1}, 1, nil, "STATICCALL", "", 0, 0, 0, 0, 1, 1, 0, nil, 0, 0, 0, 0, 0, 0, call, "mainnet")
+	}
+
+	assert.Equal(t, []proto.Nullable[bool]{proto.Null[bool](), proto.NewNullable(false), proto.NewNullable(true), proto.NewNullable(true)}, columnRows(cols.PrecompileSuccess))
+	assert.Equal(t, []proto.Nullable[uint32]{proto.Null[uint32](), proto.NewNullable[uint32](128), proto.NewNullable[uint32](0), proto.NewNullable[uint32](3)}, columnRows(cols.PrecompileInputSize))
+	assert.Equal(t, []proto.Nullable[string]{proto.Null[string](), proto.Null[string](), proto.NewNullable("0x"), proto.NewNullable("0x00ab10")}, columnRows(cols.PrecompileInput))
+
+	names := make([]string, 0, len(cols.Input()))
+	for _, col := range cols.Input() {
+		names = append(names, col.Name)
+	}
+
+	assert.Subset(t, names, []string{"precompile_success", "precompile_input_size", "precompile_input"})
+}
+
+func columnRows[T any](col *proto.ColNullable[T]) []proto.Nullable[T] {
+	rows := make([]proto.Nullable[T], col.Rows())
+	for i := range rows {
+		rows[i] = col.Row(i)
+	}
+
+	return rows
 }

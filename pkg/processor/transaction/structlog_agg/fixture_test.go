@@ -3,6 +3,7 @@ package structlog_agg
 import (
 	"encoding/hex"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -127,4 +128,54 @@ func calldataFloor(data []byte) uint64 {
 	}
 
 	return 21000 + 10*tokens
+}
+
+func TestFixturePrecompileFramesMatchCallTracer(t *testing.T) {
+	// The callTracer reports each precompile call's error, gas and input independently of the
+	// structlogs: RPC mode must read success and input size from the stacks, and embedded mode
+	// must also store modexp's input and the precompile's exact gas.
+	fx := testutil.LoadTraceFixture(t, testutil.TraceFixturePrecompiles)
+	tx := fx.Tx(t)
+	p := &Processor{}
+	want := fx.PrecompileCalls()
+
+	require.Len(t, want, 13)
+
+	for mode, trace := range map[string]*execution.TraceTransaction{"rpc": fx.RPCTrace(), "embedded": fx.EmbeddedTrace()} {
+		var got []CallFrameRow
+
+		for _, row := range sortFrames(p.buildCallFrames(trace, tx)) {
+			if row.Operation == "" && row.Precompile != nil {
+				got = append(got, row)
+			}
+		}
+
+		require.Len(t, got, len(want), mode)
+
+		for i, call := range want {
+			input, err := hex.DecodeString(strings.TrimPrefix(call.Input, "0x"))
+			require.NoError(t, err)
+
+			row := got[i]
+			require.Equal(t, strings.ToLower(call.To), *row.TargetAddress, "%s call %d", mode, i)
+			require.Equal(t, call.Error == "", row.Precompile.Success, "%s call %d", mode, i)
+			require.Equal(t, uint32(len(input)), row.Precompile.InputSize, "%s call %d", mode, i)
+
+			if mode == "rpc" {
+				require.Nil(t, row.Precompile.Input, "%s call %d", mode, i)
+
+				continue
+			}
+
+			gasUsed, err := strconv.ParseUint(strings.TrimPrefix(call.GasUsed, "0x"), 16, 64)
+			require.NoError(t, err)
+			require.Equal(t, gasUsed, row.Gas, "%s call %d", mode, i)
+
+			if call.To == "0x0000000000000000000000000000000000000005" {
+				require.Equal(t, input, row.Precompile.Input, "%s call %d", mode, i)
+			} else {
+				require.Nil(t, row.Precompile.Input, "%s call %d", mode, i)
+			}
+		}
+	}
 }

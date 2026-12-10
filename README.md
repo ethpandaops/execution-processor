@@ -289,6 +289,18 @@ receipt_gas = max(used - min(gas_refund, used / 5), 21000 + 10 * (zero_bytes + 4
 
 The second term of `max` is the EIP-7623 calldata floor. A top-level contract creation also pays its code deposit, 200 gas per deployed byte, which no opcode accounts for. A transaction that halts exceptionally (out of gas, invalid opcode) burns its remaining gas, which `gas_cumulative` also leaves out. Earlier versions derived `intrinsic_gas` from the trace's gas used, which made it too high by the refund on embedded (erigone) traces.
 
+### Precompile Calls
+
+A call into a precompile runs no opcodes, so the aggregator adds a summary row for the frame it opens, like a call to an account without code. Its summary row, and no other row, fills three columns:
+
+| Column | Description |
+|--------|-------------|
+| `precompile_success` | Whether the precompile succeeded: false when it failed (invalid input, out of gas) or the call failed before it ran |
+| `precompile_input_size` | Length of the call's input in bytes |
+| `precompile_input` | `0x`-prefixed hex of the input of a modexp (`0x05`) call, at most its first 3,168 bytes (the most modexp reads from Osaka, EIP-7823); NULL for other precompiles and in RPC mode |
+
+In embedded mode erigone's tracer records each call into a precompile of the active fork, with its outcome, input and exact gas, so a call to `0x100` before Osaka (an empty account then) is not a precompile frame. In RPC mode the processor takes the outcome from the value the call pushed and the input size from its `argsLength`, decides precompiles by address, and infers their gas from the call's. The table needs xatu's migration adding these columns before this version writes to it.
+
 ### Resource Gas Decomposition
 
 The aggregator computes building-block columns that enable downstream SQL to decompose EVM gas into resource categories (compute, memory, storage access):
