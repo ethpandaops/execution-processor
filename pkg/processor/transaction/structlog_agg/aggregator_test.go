@@ -1164,6 +1164,47 @@ func TestBuildCallFrames_RPCPrecompileCalls(t *testing.T) {
 	assert.Equal(t, execution.PrecompileCall{Success: true, GasUsed: 300, InputSize: 0xc0}, *modexp.Precompile)
 }
 
+type directPrecompileTx struct {
+	precompileTestTx
+
+	to   execution.Address
+	data []byte
+}
+
+func (tx directPrecompileTx) To() *execution.Address { return &tx.to }
+func (tx directPrecompileTx) Data() []byte           { return tx.data }
+
+func TestBuildCallFrames_TransactionToPrecompile(t *testing.T) {
+	// A transaction sent straight to a precompile runs no opcodes, so only its root row can
+	// carry the call.
+	modexp := directPrecompileTx{to: execution.Address{19: 0x05}, data: make([]byte, 99)}
+	p256 := directPrecompileTx{to: execution.Address{18: 0x01}, data: make([]byte, 160)}
+	contract := directPrecompileTx{to: execution.Address{19: 0x42}, data: make([]byte, 4)}
+	traced := &execution.PrecompileCall{Success: true, GasUsed: 500, InputSize: 99, Input: make([]byte, 99)}
+
+	tests := []struct {
+		name  string
+		trace *execution.TraceTransaction
+		tx    execution.Transaction
+		want  *execution.PrecompileCall
+	}{
+		{"traced", &execution.TraceTransaction{PrecompilesTraced: true, RootPrecompile: traced}, modexp, traced},
+		{"traced empty account at 0x100 before Osaka", &execution.TraceTransaction{PrecompilesTraced: true}, p256, nil},
+		{"rpc decides by address", &execution.TraceTransaction{}, modexp, &execution.PrecompileCall{Success: true, InputSize: 99}},
+		{"rpc failed", &execution.TraceTransaction{Failed: true}, p256, &execution.PrecompileCall{Success: false, InputSize: 160}},
+		{"rpc not a precompile", &execution.TraceTransaction{}, contract, nil},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rows := (&Processor{}).buildCallFrames(tt.trace, tt.tx)
+
+			require.Len(t, rows, 1)
+			assert.Equal(t, tt.want, rows[0].Precompile)
+		})
+	}
+}
+
 func TestColumns_PrecompileFields(t *testing.T) {
 	cols := NewColumns()
 	now := time.Now()

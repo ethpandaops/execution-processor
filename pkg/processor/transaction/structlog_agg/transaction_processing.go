@@ -105,6 +105,8 @@ func (p *Processor) buildCallFrames(trace *execution.TraceTransaction, tx execut
 		intrinsicGas := computeIntrinsicGas(tx)
 		rootFrame.IntrinsicGas = &intrinsicGas
 
+		rootFrame.Precompile = rootPrecompileCall(trace, tx)
+
 		// gas_refund is 0 for simple transfers (no SSTORE operations)
 
 		return []CallFrameRow{rootFrame}
@@ -297,6 +299,24 @@ func formatAddress(addr string) string {
 	}
 
 	return fmt.Sprintf("0x%040s", hex)
+}
+
+// rootPrecompileCall returns the transaction's own call when it is sent straight to a precompile.
+// A tracer that traces precompiles reports it. Otherwise the target is decided by address, and
+// the call succeeded when the transaction did.
+func rootPrecompileCall(trace *execution.TraceTransaction, tx execution.Transaction) *execution.PrecompileCall {
+	if trace.PrecompilesTraced {
+		return trace.RootPrecompile
+	}
+
+	if tx.To() == nil || !isPrecompile(tx.To().Hex()) {
+		return nil
+	}
+
+	return &execution.PrecompileCall{
+		Success:   !trace.Failed,
+		InputSize: uint32(len(tx.Data())), //nolint:gosec // calldata is bounded by the gas limit
+	}
 }
 
 // returnsImmediately reports whether structlog i is a CALL-family opcode whose callee ran no
