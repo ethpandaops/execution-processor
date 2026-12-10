@@ -131,9 +131,10 @@ func calldataFloor(data []byte) uint64 {
 }
 
 func TestFixturePrecompileFramesMatchCallTracer(t *testing.T) {
-	// The callTracer reports each precompile call's error, gas and input independently of the
-	// structlogs: RPC mode must read success and input size from the stacks, and embedded mode
-	// must also store modexp's input and the precompile's exact gas.
+	// RPC mode must read each precompile call's success and input size from the stacks, which
+	// the callTracer reports independently. EmbeddedTrace builds the tracer's records from that
+	// same callTracer, so the embedded half checks that the aggregator stores them, modexp's
+	// input and the precompile's exact gas; erigone's replay test checks the tracer itself.
 	fx := testutil.LoadTraceFixture(t, testutil.TraceFixturePrecompiles)
 	tx := fx.Tx(t)
 	p := &Processor{}

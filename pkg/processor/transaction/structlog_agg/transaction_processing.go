@@ -141,7 +141,7 @@ func (p *Processor) buildCallFrames(trace *execution.TraceTransaction, tx execut
 	}
 
 	// Classify cold vs warm access for each opcode.
-	coldCounts := structlog.ClassifyColdAccess(trace.Structlogs, gasSelf, memExpGas)
+	coldCounts := structlog.ClassifyColdAccess(trace.Structlogs, gasSelf, memExpGas, trace.PrecompilesTraced)
 
 	// Initialize frame aggregator
 	aggregator := NewFrameAggregator()

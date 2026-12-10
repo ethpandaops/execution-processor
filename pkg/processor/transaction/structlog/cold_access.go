@@ -29,7 +29,10 @@ const (
 // The gasSelf parameter should contain the gas excluding child frame gas
 // (as computed by ComputeGasSelf). The memExpGas parameter contains the
 // memory expansion gas for each opcode (nil if memory data is unavailable,
-// in which case memory expansion is assumed to be 0).
+// in which case memory expansion is assumed to be 0). precompilesTraced says
+// the tracer marked every call into a precompile (StructLog.Precompile), so
+// those calls, not the static address list, decide which targets are
+// precompiles.
 //
 // Returns a slice of cold access counts corresponding to each structlog index.
 // Returns nil if structlogs is empty.
@@ -37,6 +40,7 @@ func ClassifyColdAccess(
 	structlogs []execution.StructLog,
 	gasSelf []uint64,
 	memExpGas []uint64,
+	precompilesTraced bool,
 ) []uint64 {
 	if len(structlogs) == 0 {
 		return nil
@@ -45,14 +49,14 @@ func ClassifyColdAccess(
 	coldCounts := make([]uint64, len(structlogs))
 
 	for i := range structlogs {
-		coldCounts[i] = classifyOpcode(&structlogs[i], gasSelf[i], getMemExp(memExpGas, i))
+		coldCounts[i] = classifyOpcode(&structlogs[i], gasSelf[i], getMemExp(memExpGas, i), precompilesTraced)
 	}
 
 	return coldCounts
 }
 
 // classifyOpcode determines the cold access count for a single opcode.
-func classifyOpcode(sl *execution.StructLog, gasSelf, memExp uint64) uint64 {
+func classifyOpcode(sl *execution.StructLog, gasSelf, memExp uint64, precompilesTraced bool) uint64 {
 	switch sl.Op {
 	case "SLOAD":
 		return classifySload(sl.GasCost)
@@ -64,7 +68,7 @@ func classifyOpcode(sl *execution.StructLog, gasSelf, memExp uint64) uint64 {
 		return classifyAccountAccess(sl.GasCost)
 
 	case OpcodeCALL, OpcodeSTATICCALL, OpcodeDELEGATECALL, OpcodeCALLCODE:
-		return classifyCall(sl, gasSelf, memExp)
+		return classifyCall(sl, gasSelf, memExp, precompilesTraced)
 
 	case "EXTCODECOPY":
 		return classifyExtCodeCopy(sl, gasSelf, memExp)
@@ -135,7 +139,7 @@ func classifyAccountAccess(gasCost uint64) uint64 {
 //
 // Note: STATICCALL/DELEGATECALL never transfer value, so value normalization
 // is skipped for them.
-func classifyCall(sl *execution.StructLog, gasSelf, memExp uint64) uint64 {
+func classifyCall(sl *execution.StructLog, gasSelf, memExp uint64, precompilesTraced bool) uint64 {
 	remaining := gasSelf
 
 	// Step 1: Subtract memory expansion cost.
@@ -172,8 +176,14 @@ func classifyCall(sl *execution.StructLog, gasSelf, memExp uint64) uint64 {
 	}
 
 	// Precompile targets are always warm (EIP-2929 pre-warms them in the
-	// access list before execution begins).
-	if sl.CallToAddress != nil && IsPrecompile(*sl.CallToAddress) {
+	// access list before execution begins). Only the active fork's precompiles
+	// are pre-warmed, so a traced call to an address that is not one yet
+	// (0x100 before Osaka) is classified like any other account.
+	if precompilesTraced {
+		if sl.Precompile != nil {
+			return 0
+		}
+	} else if sl.CallToAddress != nil && IsPrecompile(*sl.CallToAddress) {
 		return 0
 	}
 

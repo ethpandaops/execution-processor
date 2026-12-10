@@ -30,18 +30,21 @@ const MaxKeptPrecompileInput = 96 + 3*1024
 
 // PrecompileCall is a CALL-family opcode's call into a precompile.
 type PrecompileCall struct {
-	// Success is false when the precompile failed (invalid input, out of gas) or the call
-	// failed before it ran (call depth, insufficient balance).
+	// Success is false when the precompile failed (malformed input, out of gas) or the call
+	// failed before it ran (call depth, insufficient balance). ecrecover (0x01) and P256VERIFY
+	// (0x100) report an invalid signature by succeeding with empty output, so Success is not
+	// whether a signature was valid.
 	Success bool `json:"success"`
 
-	// GasUsed is the gas the precompile consumed: all the gas it was given when it failed.
+	// GasUsed is the gas the precompile consumed: all the gas it was given when it failed, and
+	// 0 when the call failed before it ran.
 	GasUsed uint64 `json:"gasUsed"`
 
 	// InputSize is the length of the call's input in bytes.
 	InputSize uint32 `json:"inputSize"`
 
 	// Input is the call's input as KeepPrecompileInput keeps it, nil when it keeps none.
-	Input []byte `json:"input,omitempty"`
+	Input []byte `json:"input"`
 }
 
 // KeepPrecompileInput returns a copy of the part of a call's input to precompile addr that is

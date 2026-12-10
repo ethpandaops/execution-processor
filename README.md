@@ -295,11 +295,11 @@ A call into a precompile runs no opcodes, so the aggregator adds a summary row f
 
 | Column | Description |
 |--------|-------------|
-| `precompile_success` | Whether the precompile succeeded: false when it failed (invalid input, out of gas) or the call failed before it ran |
+| `precompile_success` | Whether the precompile succeeded: false when it failed (malformed input, out of gas) or the call failed before it ran. ecrecover (`0x01`) and P256VERIFY (`0x100`) report an invalid signature by succeeding with empty output |
 | `precompile_input_size` | Length of the call's input in bytes |
 | `precompile_input` | `0x`-prefixed hex of the input of a modexp (`0x05`) call, at most its first 3,168 bytes (the most modexp reads from Osaka, EIP-7823); NULL for other precompiles and in RPC mode |
 
-In embedded mode erigone's tracer records each call into a precompile of the active fork, with its outcome, input and exact gas, so a call to `0x100` before Osaka (an empty account then) is not a precompile frame. In RPC mode the processor takes the outcome from the value the call pushed and the input size from its `argsLength`, decides precompiles by address, and infers their gas from the call's. The table needs xatu's migration adding these columns before this version writes to it.
+In embedded mode erigone's tracer records each call into a precompile of the active fork, with its outcome, input and exact gas, so a call to `0x100` before Osaka (an empty account then) is not a precompile frame. In RPC mode the processor takes the outcome from the value the call pushed and the input size from its `argsLength`, decides precompiles by address, and infers their gas from the call's. Deciding by address treats a call to a precompile address before its fork (`0x100` before Osaka) as a precompile call. The inferred gas includes any value transfer cost and memory expansion, and the columns are NULL when the trace has no stacks. The table needs xatu's migration adding these columns before this version writes to it.
 
 ### Resource Gas Decomposition
 

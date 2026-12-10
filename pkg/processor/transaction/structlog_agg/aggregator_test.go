@@ -1083,17 +1083,21 @@ func (precompileTestTx) AuthorizationCount() int             { return 0 }
 func addrPtr(s string) *string { return &s }
 
 func TestBuildCallFrames_TracedPrecompileCalls(t *testing.T) {
-	// A tracer that traces precompiles decides which calls reached one: 0x100 before Osaka is an
-	// empty account, so its call keeps all its gas. A failed precompile call consumes the gas it
-	// was given and its frame records the failure.
+	// A tracer that traces precompiles decides which calls reached one and how much gas each
+	// used. 0x100 before Osaka is a cold empty account, so its call keeps all 2,600 gas and is a
+	// cold access. A failed precompile consumes the gas it was given and its frame records the
+	// failure. A CALL with value to identity keeps the 9,000 value cost (less the 2,300 stipend
+	// it forwards) on the CALL row, where inferring the gas would hand it to the precompile.
 	failed := &execution.PrecompileCall{Success: false, GasUsed: 3200, InputSize: 7}
+	identity := &execution.PrecompileCall{Success: true, GasUsed: 18, InputSize: 4}
 	trace := &execution.TraceTransaction{
 		PrecompilesTraced: true,
 		Structlogs: []execution.StructLog{
-			{Op: "PUSH1", Depth: 1, Gas: 10000, GasCost: 3, GasUsed: 3},
-			{Op: "STATICCALL", Depth: 1, Gas: 9997, GasCost: 100, GasUsed: 3300, CallToAddress: addrPtr("0x0000000000000000000000000000000000000008"), Precompile: failed},
-			{Op: "STATICCALL", Depth: 1, Gas: 6697, GasCost: 100, GasUsed: 100, CallToAddress: addrPtr("0x0000000000000000000000000000000000000100")},
-			{Op: "STOP", Depth: 1, Gas: 6597},
+			{Op: "PUSH1", Depth: 1, Gas: 30000, GasCost: 3, GasUsed: 3},
+			{Op: "STATICCALL", Depth: 1, Gas: 29997, GasCost: 100, GasUsed: 3300, CallToAddress: addrPtr("0x0000000000000000000000000000000000000008"), Precompile: failed},
+			{Op: "STATICCALL", Depth: 1, Gas: 26697, GasCost: 2600, GasUsed: 2600, CallToAddress: addrPtr("0x0000000000000000000000000000000000000100")},
+			{Op: "CALL", Depth: 1, Gas: 24097, GasCost: 9100, GasUsed: 6818, CallToAddress: addrPtr("0x0000000000000000000000000000000000000004"), CallTransfersValue: true, Precompile: identity},
+			{Op: "STOP", Depth: 1, Gas: 17279},
 		},
 	}
 
@@ -1109,12 +1113,23 @@ func TestBuildCallFrames_TracedPrecompileCalls(t *testing.T) {
 	assert.Nil(t, empty.Precompile)
 	assert.Equal(t, uint64(0), empty.Gas)
 
-	call := getOpcodeRow(frames, 0, "STATICCALL")
+	identityFrame := getSummaryRow(frames, 3)
+	require.NotNil(t, identityFrame)
+	assert.Same(t, identity, identityFrame.Precompile)
+	assert.Equal(t, uint64(18), identityFrame.Gas)
+
+	staticCalls := getOpcodeRow(frames, 0, "STATICCALL")
+	require.NotNil(t, staticCalls)
+	assert.Equal(t, uint64(100+2600), staticCalls.Gas, "100 of overhead for the pairing, all of the empty account's gas")
+	assert.Equal(t, uint64(1), staticCalls.ColdAccessCount, "the empty account at 0x100 was cold")
+
+	call := getOpcodeRow(frames, 0, "CALL")
 	require.NotNil(t, call)
-	assert.Equal(t, uint64(200), call.Gas, "100 of overhead for each call")
+	assert.Equal(t, uint64(6800), call.Gas)
+	assert.Equal(t, uint64(0), call.ColdAccessCount)
 
 	for _, row := range frames {
-		if row.CallFrameID != 1 {
+		if row.CallFrameID != 1 && row.CallFrameID != 3 {
 			assert.Nil(t, row.Precompile, "frame %d %s", row.CallFrameID, row.Operation)
 		}
 	}
