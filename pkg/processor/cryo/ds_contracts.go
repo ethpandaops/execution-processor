@@ -4,6 +4,9 @@ import (
 	"time"
 
 	"github.com/ClickHouse/ch-go/proto"
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/crypto"
 
 	"github.com/ethpandaops/execution-processor/pkg/processor/cryo/decode"
 )
@@ -48,10 +51,8 @@ func decodeContracts(t *decode.Table, meta rowMeta) ([]contractRow, error) {
 		factory         = p.str("factory")
 		initCode        = p.str("init_code")
 		code            = p.str("code")
-		initCodeHash    = p.str("init_code_hash")
 		nInitCodeBytes  = p.int("n_init_code_bytes")
 		nCodeBytes      = p.int("n_code_bytes")
-		codeHash        = p.str("code_hash")
 	)
 
 	if p.err != nil {
@@ -75,17 +76,25 @@ func decodeContracts(t *decode.Table, meta rowMeta) ([]contractRow, error) {
 			Factory:         hexOrEmpty(factory, i),
 			InitCode:        hexOrEmpty(initCode, i),
 			Code:            nullableHex(code, i),
-			InitCodeHash:    hexOrEmpty(initCodeHash, i),
+			InitCodeHash:    keccakHex(initCode, i),
 			//nolint:gosec // cryo emits n_init_code_bytes as a parquet uint32
 			NInitCodeBytes: uint32(uintOrZero(nInitCodeBytes, i)),
 			//nolint:gosec // cryo emits n_code_bytes as a parquet uint32
 			NCodeBytes:      uint32(uintOrZero(nCodeBytes, i)),
-			CodeHash:        hexOrEmpty(codeHash, i),
+			CodeHash:        keccakHex(code, i),
 			MetaNetworkName: meta.network,
 		})
 	}
 
 	return rows, nil
+}
+
+// keccakHex hashes a hex column's bytes. cryo's contracts dataset writes the
+// hash of the runtime code into init_code_hash and the hash of the init code
+// into code_hash, so the hashes are taken from the code itself rather than
+// from those columns: https://github.com/paradigmxyz/cryo/blob/80eedf5355ca7b141d48123126515e6c9dd7d290/crates/freeze/src/datasets/contracts.rs#L101-L102
+func keccakHex(c *decode.Column, i int) string {
+	return hexutil.Encode(crypto.Keccak256(common.FromHex(hexOrEmpty(c, i))))
 }
 
 type contractColumns struct {
