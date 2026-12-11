@@ -31,16 +31,23 @@ const (
 	TraceFixtureContractCreation = "mainnet_create_0xd9e4a56f.json.gz"
 	// TraceFixtureAccessList is mainnet tx 0x49244f25 (block 25500000): an EIP-2930 access list, no refund.
 	TraceFixtureAccessList = "mainnet_access_list_0x49244f25.json.gz"
+	// TraceFixturePrecompiles is mainnet tx 0x35eaca3e (block 26501946): ten sha256, two modexp and one
+	// bn256 pairing STATICCALL. Recorded from a node that runs only JS tracers, so each step's stack
+	// holds only what the processors read: the top 7 entries for calls, creates, RETURN, REVERT and
+	// EXTCODECOPY, the top entry elsewhere.
+	TraceFixturePrecompiles = "mainnet_precompiles_0x35eaca3e.json.gz"
 )
 
 // CallTraceFrame is one frame of a callTracer result.
 type CallTraceFrame struct {
-	Type   string           `json:"type"`
-	From   string           `json:"from"`
-	To     string           `json:"to"`
-	Error  string           `json:"error"`
-	Output string           `json:"output"`
-	Calls  []CallTraceFrame `json:"calls"`
+	Type    string           `json:"type"`
+	From    string           `json:"from"`
+	To      string           `json:"to"`
+	Error   string           `json:"error"`
+	Input   string           `json:"input"`
+	Output  string           `json:"output"`
+	GasUsed string           `json:"gasUsed"`
+	Calls   []CallTraceFrame `json:"calls"`
 }
 
 // FixtureTransaction is the part of an eth_getTransactionByHash result the tests read.
@@ -239,10 +246,42 @@ func (fx *TraceFixture) CreatedAddresses() []string {
 	return out
 }
 
-// EmbeddedTrace returns the trace as erigone's StructLogTracer emits it: targets and GasUsed filled, no stacks.
+// PrecompileCalls returns the callTracer's calls into precompiles, in execution order.
+func (fx *TraceFixture) PrecompileCalls() []CallTraceFrame {
+	var out []CallTraceFrame
+
+	var walk func(f *CallTraceFrame)
+
+	walk = func(f *CallTraceFrame) {
+		for i := range f.Calls {
+			if isPrecompileAddress(f.Calls[i].To) {
+				out = append(out, f.Calls[i])
+			}
+
+			walk(&f.Calls[i])
+		}
+	}
+
+	walk(&fx.CallTrace)
+
+	return out
+}
+
+// isPrecompileAddress reports whether addr is 0x01 to 0x11 or 0x100, the precompiles from Osaka.
+func isPrecompileAddress(addr string) bool {
+	v, err := strconv.ParseUint(strings.TrimPrefix(addr, "0x"), 16, 64)
+
+	return err == nil && (v >= 0x01 && v <= 0x11 || v == 0x100)
+}
+
+// EmbeddedTrace returns the trace as erigone's StructLogTracer emits it: targets, GasUsed and
+// precompile calls filled, no stacks.
 func (fx *TraceFixture) EmbeddedTrace() *execution.TraceTransaction {
 	trace := fx.RPCTrace()
 	logs := trace.Structlogs
+	precompiles := fx.PrecompileCalls()
+
+	trace.PrecompilesTraced = true
 
 	type pendingCreate struct {
 		index int
@@ -288,6 +327,11 @@ func (fx *TraceFixture) EmbeddedTrace() *execution.TraceTransaction {
 				value := strings.TrimLeft(strings.TrimPrefix(stackWord(sl, 2), "0x"), "0")
 				sl.CallTransfersValue = value != ""
 			}
+
+			if sl.CallToAddress != nil && isPrecompileAddress(*sl.CallToAddress) && len(precompiles) > 0 {
+				sl.Precompile = embeddedPrecompileCall(&precompiles[0])
+				precompiles = precompiles[1:]
+			}
 		case "CREATE", "CREATE2":
 			creates = append(creates, pendingCreate{index: i, depth: sl.Depth})
 		}
@@ -300,6 +344,35 @@ func (fx *TraceFixture) EmbeddedTrace() *execution.TraceTransaction {
 	}
 
 	return trace
+}
+
+// embeddedPrecompileCall is the precompile call the tracer records for a callTracer frame.
+func embeddedPrecompileCall(f *CallTraceFrame) *execution.PrecompileCall {
+	input, err := hex.DecodeString(strings.TrimPrefix(f.Input, "0x"))
+	if err != nil {
+		panic(err)
+	}
+
+	gasUsed, err := strconv.ParseUint(strings.TrimPrefix(f.GasUsed, "0x"), 16, 64)
+	if err != nil {
+		panic(err)
+	}
+
+	var to execution.Address
+
+	addr, err := hex.DecodeString(strings.TrimPrefix(f.To, "0x"))
+	if err != nil {
+		panic(err)
+	}
+
+	copy(to[20-len(addr):], addr)
+
+	return &execution.PrecompileCall{
+		Success:   f.Error == "",
+		GasUsed:   gasUsed,
+		InputSize: uint32(len(input)), //nolint:gosec // fixture inputs are small
+		Input:     execution.KeepPrecompileInput(to, input),
+	}
 }
 
 // stackWord returns the stack item n positions below the top, or "" if the stack is shorter.

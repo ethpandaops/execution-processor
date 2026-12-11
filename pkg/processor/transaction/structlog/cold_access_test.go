@@ -199,7 +199,7 @@ func TestClassifyCall_Boundaries(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			sl := &execution.StructLog{Op: "STATICCALL", CallToAddress: &addr}
-			assert.Equal(t, tc.expected, classifyCall(sl, tc.gasSelf, 0))
+			assert.Equal(t, tc.expected, classifyCall(sl, tc.gasSelf, 0, false))
 		})
 	}
 }
@@ -209,7 +209,7 @@ func TestClassifyCall_MemExpAndValueCombined(t *testing.T) {
 	addr := testNonPrecompileAddr
 	sl := &execution.StructLog{Op: "CALL", CallToAddress: &addr, CallTransfersValue: true}
 
-	assert.Equal(t, uint64(1), classifyCall(sl, 11900, 200))
+	assert.Equal(t, uint64(1), classifyCall(sl, 11900, 200, false))
 }
 
 func TestClassifyExtCodeCopy_Boundaries(t *testing.T) {
@@ -236,7 +236,7 @@ func TestClassifySelfdestruct_Boundaries(t *testing.T) {
 }
 
 func TestClassifyColdAccess_Empty(t *testing.T) {
-	result := ClassifyColdAccess(nil, nil, nil)
+	result := ClassifyColdAccess(nil, nil, nil, false)
 	assert.Nil(t, result)
 }
 
@@ -259,7 +259,7 @@ func TestClassifyColdAccess_SLOAD(t *testing.T) {
 			}
 			gasSelf := []uint64{tc.gasCost}
 
-			result := ClassifyColdAccess(structlogs, gasSelf, nil)
+			result := ClassifyColdAccess(structlogs, gasSelf, nil, false)
 			assert.Equal(t, tc.expected, result[0])
 		})
 	}
@@ -286,7 +286,7 @@ func TestClassifyColdAccess_SSTORE(t *testing.T) {
 			}
 			gasSelf := []uint64{tc.gasCost}
 
-			result := ClassifyColdAccess(structlogs, gasSelf, nil)
+			result := ClassifyColdAccess(structlogs, gasSelf, nil, false)
 			assert.Equal(t, tc.expected, result[0])
 		})
 	}
@@ -301,7 +301,7 @@ func TestClassifyColdAccess_AccountAccess(t *testing.T) {
 				{Op: opcode, GasCost: 100, Depth: 1},
 			}
 
-			result := ClassifyColdAccess(structlogs, []uint64{100}, nil)
+			result := ClassifyColdAccess(structlogs, []uint64{100}, nil, false)
 			assert.Equal(t, uint64(0), result[0])
 		})
 
@@ -310,7 +310,7 @@ func TestClassifyColdAccess_AccountAccess(t *testing.T) {
 				{Op: opcode, GasCost: 2600, Depth: 1},
 			}
 
-			result := ClassifyColdAccess(structlogs, []uint64{2600}, nil)
+			result := ClassifyColdAccess(structlogs, []uint64{2600}, nil, false)
 			assert.Equal(t, uint64(1), result[0])
 		})
 	}
@@ -338,7 +338,7 @@ func TestClassifyColdAccess_CALL_EIP7702(t *testing.T) {
 				{Op: "STATICCALL", GasCost: tc.gasSelf, Depth: 1, CallToAddress: &addr},
 			}
 
-			result := ClassifyColdAccess(structlogs, []uint64{tc.gasSelf}, nil)
+			result := ClassifyColdAccess(structlogs, []uint64{tc.gasSelf}, nil, false)
 			assert.Equal(t, tc.expected, result[0])
 		})
 	}
@@ -368,7 +368,7 @@ func TestClassifyColdAccess_CALL_WithValueTransfer(t *testing.T) {
 				},
 			}
 
-			result := ClassifyColdAccess(structlogs, []uint64{tc.gasSelf}, nil)
+			result := ClassifyColdAccess(structlogs, []uint64{tc.gasSelf}, nil, false)
 			assert.Equal(t, tc.expected, result[0])
 		})
 	}
@@ -403,7 +403,7 @@ func TestClassifyColdAccess_CALL_NewAccountSubtraction(t *testing.T) {
 				},
 			}
 
-			result := ClassifyColdAccess(structlogs, []uint64{tc.gasSelf}, nil)
+			result := ClassifyColdAccess(structlogs, []uint64{tc.gasSelf}, nil, false)
 			assert.Equal(t, tc.expected, result[0])
 		})
 	}
@@ -416,7 +416,7 @@ func TestClassifyColdAccess_CALL_Precompile(t *testing.T) {
 		{Op: "CALL", GasCost: 5000, Depth: 1, CallToAddress: &precompileAddr},
 	}
 
-	result := ClassifyColdAccess(structlogs, []uint64{5000}, nil)
+	result := ClassifyColdAccess(structlogs, []uint64{5000}, nil, false)
 	assert.Equal(t, uint64(0), result[0])
 }
 
@@ -447,7 +447,7 @@ func TestClassifyColdAccess_EXTCODECOPY(t *testing.T) {
 				memExpGas = []uint64{tc.memExp}
 			}
 
-			result := ClassifyColdAccess(structlogs, []uint64{tc.gasSelf}, memExpGas)
+			result := ClassifyColdAccess(structlogs, []uint64{tc.gasSelf}, memExpGas, false)
 			assert.Equal(t, tc.expected, result[0])
 		})
 	}
@@ -470,7 +470,7 @@ func TestClassifyColdAccess_SELFDESTRUCT(t *testing.T) {
 				{Op: "SELFDESTRUCT", GasCost: tc.gasCost, Depth: 1},
 			}
 
-			result := ClassifyColdAccess(structlogs, []uint64{tc.gasCost}, nil)
+			result := ClassifyColdAccess(structlogs, []uint64{tc.gasCost}, nil, false)
 			assert.Equal(t, tc.expected, result[0])
 		})
 	}
@@ -486,7 +486,7 @@ func TestClassifyColdAccess_NonAccessOpcodes(t *testing.T) {
 				{Op: opcode, GasCost: 3, Depth: 1},
 			}
 
-			result := ClassifyColdAccess(structlogs, []uint64{3}, nil)
+			result := ClassifyColdAccess(structlogs, []uint64{3}, nil, false)
 			assert.Equal(t, uint64(0), result[0])
 		})
 	}
@@ -523,7 +523,7 @@ func TestClassifyColdAccess_CALL_RPCValueFallback(t *testing.T) {
 				},
 			}
 
-			result := ClassifyColdAccess(structlogs, []uint64{tc.gasSelf}, nil)
+			result := ClassifyColdAccess(structlogs, []uint64{tc.gasSelf}, nil, false)
 			assert.Equal(t, tc.expected, result[0])
 		})
 	}
@@ -563,7 +563,7 @@ func TestClassifyColdAccess_EXTCODECOPY_RPCSizeFallback(t *testing.T) {
 				{Op: "EXTCODECOPY", GasCost: tc.gasSelf, Depth: 1, Stack: &stack},
 			}
 
-			result := ClassifyColdAccess(structlogs, []uint64{tc.gasSelf}, nil)
+			result := ClassifyColdAccess(structlogs, []uint64{tc.gasSelf}, nil, false)
 			assert.Equal(t, tc.expected, result[0])
 		})
 	}

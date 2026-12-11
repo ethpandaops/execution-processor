@@ -334,6 +334,7 @@ func (p *Processor) flushRows(ctx context.Context, rows []insertRow) error {
 			row.Frame.MemWordsSqSumAfter,
 			row.Frame.MemExpansionGas,
 			row.Frame.ColdAccessCount,
+			row.Frame.Precompile,
 			row.Network,
 		)
 	}

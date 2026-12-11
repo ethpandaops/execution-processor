@@ -3,6 +3,7 @@ package structlog_agg
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -104,6 +105,8 @@ func (p *Processor) buildCallFrames(trace *execution.TraceTransaction, tx execut
 		intrinsicGas := computeIntrinsicGas(tx)
 		rootFrame.IntrinsicGas = &intrinsicGas
 
+		rootFrame.Precompile = rootPrecompileCall(trace, tx)
+
 		// gas_refund is 0 for simple transfers (no SSTORE operations)
 
 		return []CallFrameRow{rootFrame}
@@ -140,7 +143,7 @@ func (p *Processor) buildCallFrames(trace *execution.TraceTransaction, tx execut
 	}
 
 	// Classify cold vs warm access for each opcode.
-	coldCounts := structlog.ClassifyColdAccess(trace.Structlogs, gasSelf, memExpGas)
+	coldCounts := structlog.ClassifyColdAccess(trace.Structlogs, gasSelf, memExpGas, trace.PrecompilesTraced)
 
 	// Initialize frame aggregator
 	aggregator := NewFrameAggregator()
@@ -160,27 +163,37 @@ func (p *Processor) buildCallFrames(trace *execution.TraceTransaction, tx execut
 		callToAddr := sl.CallToAddress
 
 		// Before processing parent CALL: detect precompile and compute gas split.
-		// Precompile gas = gasSelf minus CALL overhead, adjusted for memory expansion.
+		// A tracer that traces precompiles reports the precompile's exact gas; otherwise it is
+		// gasSelf minus the CALL overhead, adjusted for memory expansion.
 		// Precompiles are always warm (EIP-2929 pre-warms them).
 		effectiveGasSelf := gasSelf[i]
 
-		var precompileGas uint64
+		var (
+			precompile    *execution.PrecompileCall
+			precompileGas uint64
+		)
 
-		if isCallOpcode(sl.Op) && callToAddr != nil && i+1 < len(trace.Structlogs) {
-			nextDepth := trace.Structlogs[i+1].Depth
-			if nextDepth == sl.Depth && isPrecompile(*callToAddr) {
+		if returnsImmediately(trace.Structlogs, i) && callToAddr != nil {
+			switch {
+			case trace.PrecompilesTraced:
+				precompile = sl.Precompile
+				if precompile != nil {
+					precompileGas = min(precompile.GasUsed, gasSelf[i])
+				}
+			case isPrecompile(*callToAddr):
 				memExp := uint64(0)
 				if memExpGas != nil {
 					memExp = memExpGas[i]
 				}
 
-				overhead := uint64(100) + memExp
-
-				if gasSelf[i] > overhead {
+				if overhead := uint64(100) + memExp; gasSelf[i] > overhead {
 					precompileGas = gasSelf[i] - overhead
-					effectiveGasSelf = overhead
 				}
+
+				precompile = precompileCallFromStack(sl, &trace.Structlogs[i+1], precompileGas)
 			}
+
+			effectiveGasSelf = gasSelf[i] - precompileGas
 		}
 
 		// Get per-opcode resource gas values (0 if data unavailable).
@@ -207,18 +220,14 @@ func (p *Processor) buildCallFrames(trace *execution.TraceTransaction, tx execut
 
 		// Emit synthetic frame for ALL immediate-return CALLs (EOA + precompile).
 		// For EOA calls: precompileGas = 0, so frame has gas=0 (unchanged behavior).
-		// For precompile calls: frame has gas=precompileGas.
-		if isCallOpcode(sl.Op) && callToAddr != nil {
-			if i+1 < len(trace.Structlogs) {
-				nextDepth := trace.Structlogs[i+1].Depth
-				if nextDepth == sl.Depth {
-					synthFrameID, synthFramePath := callTracker.issueFrameID()
-					aggregator.ProcessStructlog(&execution.StructLog{
-						Op:    "",
-						Depth: sl.Depth + 1,
-					}, i, synthFrameID, synthFramePath, precompileGas, precompileGas, callToAddr, sl, 0, 0, 0, 0)
-				}
-			}
+		// For precompile calls: frame has gas=precompileGas and carries the call's outcome.
+		if returnsImmediately(trace.Structlogs, i) && callToAddr != nil {
+			synthFrameID, synthFramePath := callTracker.issueFrameID()
+			aggregator.ProcessStructlog(&execution.StructLog{
+				Op:         "",
+				Depth:      sl.Depth + 1,
+				Precompile: precompile,
+			}, i, synthFrameID, synthFramePath, precompileGas, precompileGas, callToAddr, sl, 0, 0, 0, 0)
 		}
 
 		prevStructlog = sl
@@ -290,6 +299,57 @@ func formatAddress(addr string) string {
 	}
 
 	return fmt.Sprintf("0x%040s", hex)
+}
+
+// rootPrecompileCall returns the transaction's own call when it is sent straight to a precompile.
+// A tracer that traces precompiles reports it. Otherwise the target is decided by address, and
+// the call succeeded when the transaction did.
+func rootPrecompileCall(trace *execution.TraceTransaction, tx execution.Transaction) *execution.PrecompileCall {
+	if trace.PrecompilesTraced {
+		return trace.RootPrecompile
+	}
+
+	if tx.To() == nil || !isPrecompile(tx.To().Hex()) {
+		return nil
+	}
+
+	return &execution.PrecompileCall{
+		Success:   !trace.Failed,
+		InputSize: uint32(len(tx.Data())), //nolint:gosec // calldata is bounded by the gas limit
+	}
+}
+
+// returnsImmediately reports whether structlog i is a CALL-family opcode whose callee ran no
+// opcodes (an account without code or a precompile): the next opcode is at the same depth.
+func returnsImmediately(structlogs []execution.StructLog, i int) bool {
+	return isCallOpcode(structlogs[i].Op) && i+1 < len(structlogs) && structlogs[i+1].Depth == structlogs[i].Depth
+}
+
+// precompileCallFromStack reads a precompile call from RPC stacks: its success from the value
+// the CALL pushed (the top of next's stack) and its input size from the CALL's argsLength. It
+// returns nil when either stack is missing.
+func precompileCallFromStack(call, next *execution.StructLog, gasUsed uint64) *execution.PrecompileCall {
+	argsLength := 4 // gas, addr, argsOffset, argsLength
+	if call.Op == opcodeCALL || call.Op == opcodeCALLCODE {
+		argsLength = 5 // gas, addr, value, argsOffset, argsLength
+	}
+
+	if call.Stack == nil || len(*call.Stack) < argsLength || next.Stack == nil || len(*next.Stack) == 0 {
+		return nil
+	}
+
+	inputSize, err := strconv.ParseUint(strings.TrimPrefix((*call.Stack)[len(*call.Stack)-argsLength], "0x"), 16, 32)
+	if err != nil {
+		return nil
+	}
+
+	success := strings.TrimLeft(strings.TrimPrefix((*next.Stack)[len(*next.Stack)-1], "0x"), "0") != ""
+
+	return &execution.PrecompileCall{
+		Success:   success,
+		GasUsed:   gasUsed,
+		InputSize: uint32(inputSize),
+	}
 }
 
 // isCallOpcode returns true if the opcode initiates a call that creates a child frame.

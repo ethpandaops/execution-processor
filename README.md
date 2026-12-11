@@ -289,6 +289,24 @@ receipt_gas = max(used - min(gas_refund, used / 5), 21000 + 10 * (zero_bytes + 4
 
 The second term of `max` is the EIP-7623 calldata floor. A top-level contract creation also pays its code deposit, 200 gas per deployed byte, which no opcode accounts for. A transaction that halts exceptionally (out of gas, invalid opcode) burns its remaining gas, which `gas_cumulative` also leaves out. Earlier versions derived `intrinsic_gas` from the trace's gas used, which made it too high by the refund on embedded (erigone) traces.
 
+### Precompile Calls
+
+A call into a precompile runs no opcodes, so the aggregator adds a summary row for the frame it opens, like a call to an account without code. A transaction sent straight to a precompile has only its root row. That summary row, and no other row, fills three columns:
+
+| Column | Description |
+|--------|-------------|
+| `precompile_success` | The precompile's own outcome: false when it failed (malformed input, out of gas) or the call failed before it ran. A caller that later reverts does not change it |
+| `precompile_input_size` | Length of the call's input in bytes |
+| `precompile_input` | `0x`-prefixed hex of the bytes a modexp (`0x05`) call reads: the 96 bytes of base, exponent and modulus lengths, then base, exponent and modulus, each capped at 1,024 bytes (3,168 at most). NULL for other precompiles and in RPC mode |
+
+`precompile_success` is not whether a check passed. ecrecover (`0x01`) and P256VERIFY (`0x100`) succeed with empty output on an invalid signature. The bn254 (`0x08`) and BLS12-381 (`0x0f`) pairings succeed with a zero word when the pairing check fails. KZG point evaluation (`0x0a`) fails on an invalid proof.
+
+A modexp input shorter than its lengths is read as if padded with zeros, so a parser must pad it the same way. From Osaka a length above 1,024 fails (EIP-7823), and before it such a call keeps only part of what follows, so its modulus can be cut short.
+
+In embedded mode erigone's tracer records each call into a precompile of the active fork, with its outcome, input and exact gas, so a call to `0x100` before Osaka (an empty account then) is not a precompile frame. In RPC mode the processor takes the outcome from the value the call pushed and the input size from its `argsLength`, decides precompiles by address, and infers their gas from the call's. Deciding by address treats a call to a precompile address before its fork (`0x100` before Osaka) as a precompile call. The inferred gas includes any value transfer cost and memory expansion.
+
+The columns are NULL on a precompile frame when the trace did not report the call: RPC traces without stacks, and rows written before this version. A census over blocks processed before then undercounts until they are reprocessed. The table needs xatu's migration adding these columns before this version writes to it.
+
 ### Resource Gas Decomposition
 
 The aggregator computes building-block columns that enable downstream SQL to decompose EVM gas into resource categories (compute, memory, storage access):
