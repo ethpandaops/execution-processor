@@ -6,7 +6,7 @@ import (
 	"github.com/ClickHouse/ch-go/proto"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
-	"github.com/ethereum/go-ethereum/crypto"
+	"golang.org/x/crypto/sha3"
 
 	"github.com/ethpandaops/execution-processor/pkg/processor/cryo/decode"
 )
@@ -93,8 +93,14 @@ func decodeContracts(t *decode.Table, meta rowMeta) ([]contractRow, error) {
 // hash of the runtime code into init_code_hash and the hash of the init code
 // into code_hash, so the hashes are taken from the code itself rather than
 // from those columns: https://github.com/paradigmxyz/cryo/blob/80eedf5355ca7b141d48123126515e6c9dd7d290/crates/freeze/src/datasets/contracts.rs#L101-L102
+//
+// It uses x/crypto rather than go-ethereum/crypto, whose cgo secp256k1 collides
+// with Erigon's when erigone embeds this module.
 func keccakHex(c *decode.Column, i int) string {
-	return hexutil.Encode(crypto.Keccak256(common.FromHex(hexOrEmpty(c, i))))
+	h := sha3.NewLegacyKeccak256()
+	h.Write(common.FromHex(hexOrEmpty(c, i)))
+
+	return hexutil.Encode(h.Sum(nil))
 }
 
 type contractColumns struct {
