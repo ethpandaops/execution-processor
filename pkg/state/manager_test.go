@@ -895,3 +895,13 @@ func TestGetHeadDistance_WaitingProcessorReportsItsDistance(t *testing.T) {
 	assert.Equal(t, "beacon_chain_head", headType)
 	assert.Equal(t, int64(-101), distance)
 }
+
+func TestGetHeadDistance_EmptyStorageStartsBelowTheLimit(t *testing.T) {
+	manager, _ := newLimitedManager(t, nil, uint64Ptr(1000), nil)
+
+	distance, headType, err := manager.GetHeadDistance(context.Background(), "test_processor", "mainnet", "forwards", big.NewInt(1080))
+
+	assert.NoError(t, err)
+	assert.Equal(t, "beacon_chain_head", headType)
+	assert.Equal(t, int64(1), distance)
+}

@@ -888,10 +888,12 @@ func (s *Manager) GetHeadDistance(ctx context.Context, processor, network, mode 
 	// which reports no block at all while a capped processor waits at the limit.
 	var currentBlock *big.Int
 
+	var isEmpty bool
+
 	if mode == tracker.BACKWARDS_MODE {
 		currentBlock, err = s.getProgressiveNextBlockBackwards(ctx, processor, network, executionHead)
 	} else {
-		currentBlock, _, err = s.getProgressiveNextBlock(ctx, processor, network, executionHead)
+		currentBlock, isEmpty, err = s.getProgressiveNextBlock(ctx, processor, network, executionHead)
 	}
 
 	if err != nil {
@@ -929,6 +931,11 @@ func (s *Manager) GetHeadDistance(ctx context.Context, processor, network, mode 
 	beaconHead, err := s.getLimiterMaxBlock(ctx, network)
 	if err != nil {
 		return 0, "", fmt.Errorf("failed to get limiter max block: %w", err)
+	}
+
+	// A capped processor with empty storage starts one below the limit, as NextBlock does.
+	if isEmpty {
+		currentBlock = new(big.Int).Sub(beaconHead, big.NewInt(1))
 	}
 
 	distance = beaconHead.Int64() - currentBlock.Int64()
