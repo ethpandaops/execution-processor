@@ -29,7 +29,7 @@ type Dependencies struct {
 	AsynqInspector *asynq.Inspector
 	RedisClient    *redis.Client
 	RedisPrefix    string
-	// StaleThreshold is how long a block may stay pending before stale detection re-queues it; zero means tracker.DefaultStaleThreshold.
+	// StaleThreshold is how long a block may stay pending before stale detection clears its tracking; zero means tracker.DefaultStaleThreshold.
 	StaleThreshold time.Duration
 }
 

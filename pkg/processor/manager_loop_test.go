@@ -213,7 +213,7 @@ func TestStaleThresholdComesFromConfig(t *testing.T) {
 			cancelled, cancel := context.WithCancel(context.Background())
 			cancel()
 
-			require.ErrorIs(t, m.initializeProcessors(cancelled), context.Canceled, "ClickHouse is unreachable, so starting the processor gives up")
+			require.ErrorIs(t, m.initializeProcessors(cancelled), context.Canceled, "the processor cannot reach ClickHouse and the context is cancelled, so initialization stops after creating it")
 
 			processor := m.processors[name]
 			require.NotNil(t, processor)
