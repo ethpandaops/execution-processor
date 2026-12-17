@@ -15,6 +15,9 @@ import (
 	"github.com/ethpandaops/execution-processor/pkg/clickhouse"
 	"github.com/ethpandaops/execution-processor/pkg/ethereum"
 	"github.com/ethpandaops/execution-processor/pkg/processor/tracker"
+	transaction_simple "github.com/ethpandaops/execution-processor/pkg/processor/transaction/simple"
+	transaction_structlog "github.com/ethpandaops/execution-processor/pkg/processor/transaction/structlog"
+	transaction_structlog_agg "github.com/ethpandaops/execution-processor/pkg/processor/transaction/structlog_agg"
 	redisconn "github.com/ethpandaops/execution-processor/pkg/redis"
 	"github.com/ethpandaops/execution-processor/pkg/state"
 )
@@ -181,4 +184,52 @@ func TestQueueChecksReuseRedisConnection(t *testing.T) {
 	}
 
 	require.Equal(t, connections, mr.TotalConnectionCount())
+}
+
+// TestStaleThresholdComesFromConfig checks each processor's blocks go stale after the configured staleThreshold, not the 5m default.
+func TestStaleThresholdComesFromConfig(t *testing.T) {
+	t.Parallel()
+
+	clickhouseConfig := clickhouse.Config{Addr: "127.0.0.1:1"}
+
+	for name, enable := range map[string]func(*Config){
+		transaction_structlog.ProcessorName: func(c *Config) {
+			c.TransactionStructlog = transaction_structlog.Config{Enabled: true, Table: "t", Config: clickhouseConfig}
+		},
+		transaction_simple.ProcessorName: func(c *Config) {
+			c.TransactionSimple = transaction_simple.Config{Enabled: true, Table: "t", Config: clickhouseConfig}
+		},
+		transaction_structlog_agg.ProcessorName: func(c *Config) {
+			c.TransactionStructlogAgg = transaction_structlog_agg.Config{Enabled: true, Table: "t", Config: clickhouseConfig}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			m, _ := newLoopTestManager(t, map[string]tracker.BlockProcessor{})
+			m.config.StaleBlockDetection = StaleBlockDetectionConfig{Enabled: true, StaleThreshold: time.Second, CheckInterval: time.Hour}
+			enable(m.config)
+
+			cancelled, cancel := context.WithCancel(context.Background())
+			cancel()
+
+			require.ErrorIs(t, m.initializeProcessors(cancelled), context.Canceled, "ClickHouse is unreachable, so starting the processor gives up")
+
+			processor := m.processors[name]
+			require.NotNil(t, processor)
+
+			ctx := context.Background()
+			completion := processor.GetCompletionTracker()
+
+			require.NoError(t, completion.RegisterBlock(ctx, 100, 1, m.network.Name, name, m.config.Mode, "queue"))
+
+			require.Eventually(t, func() bool {
+				m.checkStaleBlocks(ctx, name, processor)
+
+				tracked, err := completion.HasBlockTracking(ctx, 100, m.network.Name, name, m.config.Mode)
+
+				return err == nil && !tracked
+			}, 10*time.Second, 100*time.Millisecond, "block was not cleared as stale")
+		})
+	}
 }

@@ -431,6 +431,7 @@ func (m *Manager) initializeProcessors(ctx context.Context) error {
 			RedisClient:    m.redisClient,
 			Network:        m.network,
 			RedisPrefix:    m.redisPrefix,
+			StaleThreshold: m.config.StaleBlockDetection.StaleThreshold,
 		}, &m.config.TransactionStructlog)
 		if err != nil {
 			return fmt.Errorf("failed to create transaction_structlog processor: %w", err)
@@ -463,6 +464,7 @@ func (m *Manager) initializeProcessors(ctx context.Context) error {
 			RedisClient:    m.redisClient,
 			Network:        m.network,
 			RedisPrefix:    m.redisPrefix,
+			StaleThreshold: m.config.StaleBlockDetection.StaleThreshold,
 		}, &m.config.TransactionSimple)
 		if err != nil {
 			return fmt.Errorf("failed to create transaction_simple processor: %w", err)
@@ -495,6 +497,7 @@ func (m *Manager) initializeProcessors(ctx context.Context) error {
 			RedisClient:    m.redisClient,
 			Network:        m.network,
 			RedisPrefix:    m.redisPrefix,
+			StaleThreshold: m.config.StaleBlockDetection.StaleThreshold,
 		}, &m.config.TransactionStructlogAgg)
 		if err != nil {
 			return fmt.Errorf("failed to create transaction_structlog_agg processor: %w", err)
@@ -549,6 +552,7 @@ func (m *Manager) initializeCryoProcessors(ctx context.Context) error {
 			RedisClient:    m.redisClient,
 			Network:        m.network,
 			RedisPrefix:    m.redisPrefix,
+			StaleThreshold: m.config.StaleBlockDetection.StaleThreshold,
 		}, &m.config.Cryo, groupCfg)
 		if err != nil {
 			return fmt.Errorf("failed to create cryo processor for group %s: %w", groupCfg.Name, err)
