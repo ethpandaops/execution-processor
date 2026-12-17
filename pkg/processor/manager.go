@@ -723,6 +723,14 @@ func (m *Manager) handleLeadershipGain(ctx context.Context) {
 	m.blockProcessMutex.Lock()
 	defer m.blockProcessMutex.Unlock()
 
+	select {
+	case <-m.stopChan:
+		m.log.Info("Gained leadership while stopping - not starting block processing")
+
+		return
+	default:
+	}
+
 	m.isLeader = true
 	m.log.Info("Gained leadership - starting block processing")
 

@@ -44,6 +44,10 @@ func (p *countingProcessor) ProcessNextBlock(ctx context.Context) error {
 	return nil
 }
 
+func (p *countingProcessor) Stop(context.Context) error {
+	return nil
+}
+
 func (p *countingProcessor) GetQueues() []tracker.QueueInfo {
 	return []tracker.QueueInfo{{Name: tracker.ProcessForwardsQueue("counting")}}
 }
@@ -86,6 +90,7 @@ func newLoopTestManager(t *testing.T, processors map[string]tracker.BlockProcess
 		asynqInspector:      inspector,
 		network:             &ethereum.Network{Name: "loop_test"},
 		isLeader:            true,
+		stopChan:            make(chan struct{}),
 		queueHighWaterMarks: map[string]int{},
 	}, mr
 }
@@ -242,4 +247,24 @@ func TestStaleThresholdComesFromConfig(t *testing.T) {
 			}, 10*time.Second, 100*time.Millisecond, "block was not cleared as stale")
 		})
 	}
+}
+
+// TestLeadershipGainedDuringStopStartsNoProcessing checks a node that becomes leader once Stop has begun starts no processing loop, since Stop would never end it.
+func TestLeadershipGainedDuringStopStartsNoProcessing(t *testing.T) {
+	processor := &countingProcessor{}
+
+	m, _ := newLoopTestManager(t, map[string]tracker.BlockProcessor{"counting": processor})
+	m.isLeader = false
+
+	require.NoError(t, m.Stop(context.Background()))
+
+	ctx, cancel := context.WithCancel(context.Background())
+
+	m.handleLeadershipGain(ctx)
+
+	require.Never(t, func() bool { return processor.calls.Load() > 0 }, 300*time.Millisecond, 10*time.Millisecond,
+		"a processing loop started after Stop")
+
+	cancel()
+	m.wg.Wait()
 }
