@@ -1393,21 +1393,7 @@ func (m *Manager) checkStaleBlocks(ctx context.Context, processorName string, pr
 		return
 	}
 
-	var completionTracker *tracker.BlockCompletionTracker
-
-	switch p := processor.(type) {
-	case *transaction_structlog.Processor:
-		completionTracker = p.GetCompletionTracker()
-	case *transaction_simple.Processor:
-		completionTracker = p.GetCompletionTracker()
-	case *transaction_structlog_agg.Processor:
-		completionTracker = p.GetCompletionTracker()
-	default:
-		m.log.WithField("processor", processorName).Warn("Unknown processor type for stale block detection")
-
-		return
-	}
-
+	completionTracker := processor.GetCompletionTracker()
 	if completionTracker == nil {
 		return
 	}

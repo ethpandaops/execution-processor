@@ -14,6 +14,7 @@ import (
 
 	"github.com/ethpandaops/execution-processor/pkg/clickhouse"
 	"github.com/ethpandaops/execution-processor/pkg/ethereum"
+	"github.com/ethpandaops/execution-processor/pkg/processor/cryo"
 	"github.com/ethpandaops/execution-processor/pkg/processor/tracker"
 	transaction_simple "github.com/ethpandaops/execution-processor/pkg/processor/transaction/simple"
 	transaction_structlog "github.com/ethpandaops/execution-processor/pkg/processor/transaction/structlog"
@@ -186,11 +187,12 @@ func TestQueueChecksReuseRedisConnection(t *testing.T) {
 	require.Equal(t, connections, mr.TotalConnectionCount())
 }
 
-// TestStaleThresholdComesFromConfig checks each processor's blocks go stale after the configured staleThreshold, not the 5m default.
+// TestStaleThresholdComesFromConfig checks stale detection clears each processor's blocks after the configured staleThreshold, not the 5m default.
 func TestStaleThresholdComesFromConfig(t *testing.T) {
 	t.Parallel()
 
 	clickhouseConfig := clickhouse.Config{Addr: "127.0.0.1:1"}
+	cryoTempDir := t.TempDir()
 
 	for name, enable := range map[string]func(*Config){
 		transaction_structlog.ProcessorName: func(c *Config) {
@@ -201,6 +203,14 @@ func TestStaleThresholdComesFromConfig(t *testing.T) {
 		},
 		transaction_structlog_agg.ProcessorName: func(c *Config) {
 			c.TransactionStructlogAgg = transaction_structlog_agg.Config{Enabled: true, Table: "t", Config: clickhouseConfig}
+		},
+		"cryo_blocks": func(c *Config) {
+			c.Cryo = cryo.Config{
+				Enabled: true,
+				Config:  clickhouseConfig,
+				TempDir: cryoTempDir,
+				Groups:  []cryo.GroupConfig{{Name: "blocks", Enabled: true, Datatypes: []string{"blocks"}}},
+			}
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
