@@ -431,6 +431,7 @@ func (m *Manager) initializeProcessors(ctx context.Context) error {
 			RedisClient:    m.redisClient,
 			Network:        m.network,
 			RedisPrefix:    m.redisPrefix,
+			StaleThreshold: m.config.StaleBlockDetection.StaleThreshold,
 		}, &m.config.TransactionStructlog)
 		if err != nil {
 			return fmt.Errorf("failed to create transaction_structlog processor: %w", err)
@@ -463,6 +464,7 @@ func (m *Manager) initializeProcessors(ctx context.Context) error {
 			RedisClient:    m.redisClient,
 			Network:        m.network,
 			RedisPrefix:    m.redisPrefix,
+			StaleThreshold: m.config.StaleBlockDetection.StaleThreshold,
 		}, &m.config.TransactionSimple)
 		if err != nil {
 			return fmt.Errorf("failed to create transaction_simple processor: %w", err)
@@ -495,6 +497,7 @@ func (m *Manager) initializeProcessors(ctx context.Context) error {
 			RedisClient:    m.redisClient,
 			Network:        m.network,
 			RedisPrefix:    m.redisPrefix,
+			StaleThreshold: m.config.StaleBlockDetection.StaleThreshold,
 		}, &m.config.TransactionStructlogAgg)
 		if err != nil {
 			return fmt.Errorf("failed to create transaction_structlog_agg processor: %w", err)
@@ -549,6 +552,7 @@ func (m *Manager) initializeCryoProcessors(ctx context.Context) error {
 			RedisClient:    m.redisClient,
 			Network:        m.network,
 			RedisPrefix:    m.redisPrefix,
+			StaleThreshold: m.config.StaleBlockDetection.StaleThreshold,
 		}, &m.config.Cryo, groupCfg)
 		if err != nil {
 			return fmt.Errorf("failed to create cryo processor for group %s: %w", groupCfg.Name, err)
@@ -958,17 +962,6 @@ func (m *Manager) calculateBackpressureBackoff(current time.Duration) time.Durat
 
 // monitorQueues monitors queue health and archived items.
 func (m *Manager) monitorQueues(ctx context.Context) {
-	asynqRedisOpt := redisconn.ConnOpt(m.redisClient)
-
-	// Get queue info from Asynq Inspector
-	inspector := asynq.NewInspector(asynqRedisOpt)
-
-	defer func() {
-		if err := inspector.Close(); err != nil {
-			m.log.WithError(err).Error("Failed to close asynq inspector")
-		}
-	}()
-
 	// Monitor each processor's queues
 	for name, processor := range m.processors {
 		// Check for context cancellation between processors
@@ -1016,7 +1009,7 @@ func (m *Manager) monitorQueues(ctx context.Context) {
 			}
 
 			// Queue name is already prefixed from GetQueues()
-			info, err := inspector.GetQueueInfo(queue.Name)
+			info, err := m.asynqInspector.GetQueueInfo(queue.Name)
 			if err != nil {
 				// Queue doesn't exist yet (no tasks enqueued) - this is normal for reprocess queue
 				if strings.Contains(err.Error(), "NOT_FOUND") || strings.Contains(err.Error(), "does not exist") {
@@ -1204,16 +1197,6 @@ func (m *Manager) shouldSkipBlockProcessing(ctx context.Context, name string) (b
 	default:
 	}
 
-	asynqRedisOpt := redisconn.ConnOpt(m.redisClient)
-
-	inspector := asynq.NewInspector(asynqRedisOpt)
-
-	defer func() {
-		if err := inspector.Close(); err != nil {
-			m.log.WithError(err).Error("Failed to close asynq inspector")
-		}
-	}()
-
 	skipReasons := []string{}
 	shouldSkip := false
 
@@ -1231,7 +1214,7 @@ func (m *Manager) shouldSkipBlockProcessing(ctx context.Context, name string) (b
 	}
 
 	for _, queueName := range queuesToCheck {
-		info, err := inspector.GetQueueInfo(queueName)
+		info, err := m.asynqInspector.GetQueueInfo(queueName)
 		if err != nil {
 			// Queue doesn't exist yet (no tasks enqueued) - this is normal for reprocess queue
 			if strings.Contains(err.Error(), "NOT_FOUND") || strings.Contains(err.Error(), "does not exist") {

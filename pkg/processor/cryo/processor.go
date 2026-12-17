@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"time"
 
 	"github.com/hibiken/asynq"
 	"github.com/redis/go-redis/v9"
@@ -28,6 +29,8 @@ type Dependencies struct {
 	AsynqInspector *asynq.Inspector
 	RedisClient    *redis.Client
 	RedisPrefix    string
+	// StaleThreshold is how long a block may stay pending before stale detection clears its tracking; zero means tracker.DefaultStaleThreshold.
+	StaleThreshold time.Duration
 }
 
 // Processor collects one cryo group per block and writes each dataset it
@@ -100,7 +103,7 @@ func New(deps *Dependencies, config *Config, groupCfg *GroupConfig) (*Processor,
 		log,
 		deps.State,
 		tracker.BlockCompletionTrackerConfig{
-			StaleThreshold: tracker.DefaultStaleThreshold,
+			StaleThreshold: deps.StaleThreshold,
 			AutoRetryStale: true,
 		},
 	)

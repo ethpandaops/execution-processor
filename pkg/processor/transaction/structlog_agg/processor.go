@@ -37,6 +37,8 @@ type Dependencies struct {
 	AsynqInspector *asynq.Inspector
 	RedisClient    *redis.Client
 	RedisPrefix    string
+	// StaleThreshold is how long a block may stay pending before stale detection clears its tracking; zero means tracker.DefaultStaleThreshold.
+	StaleThreshold time.Duration
 }
 
 // insertRow wraps CallFrameRow with additional context needed for batched inserts.
@@ -130,7 +132,7 @@ func New(deps *Dependencies, config *Config) (*Processor, error) {
 		log,
 		deps.State,
 		tracker.BlockCompletionTrackerConfig{
-			StaleThreshold: tracker.DefaultStaleThreshold,
+			StaleThreshold: deps.StaleThreshold,
 			AutoRetryStale: true,
 		},
 	)
