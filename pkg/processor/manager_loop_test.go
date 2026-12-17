@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
+	"github.com/hibiken/asynq"
 	"github.com/redis/go-redis/v9"
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/require"
@@ -14,6 +15,7 @@ import (
 	"github.com/ethpandaops/execution-processor/pkg/clickhouse"
 	"github.com/ethpandaops/execution-processor/pkg/ethereum"
 	"github.com/ethpandaops/execution-processor/pkg/processor/tracker"
+	redisconn "github.com/ethpandaops/execution-processor/pkg/redis"
 	"github.com/ethpandaops/execution-processor/pkg/state"
 )
 
@@ -38,7 +40,11 @@ func (p *countingProcessor) ProcessNextBlock(ctx context.Context) error {
 	return nil
 }
 
-func newLoopTestManager(t *testing.T, processors map[string]tracker.BlockProcessor) *Manager {
+func (p *countingProcessor) GetQueues() []tracker.QueueInfo {
+	return []tracker.QueueInfo{{Name: tracker.ProcessForwardsQueue("counting")}}
+}
+
+func newLoopTestManager(t *testing.T, processors map[string]tracker.BlockProcessor) (*Manager, *miniredis.Miniredis) {
 	t.Helper()
 
 	log := logrus.New()
@@ -47,7 +53,12 @@ func newLoopTestManager(t *testing.T, processors map[string]tracker.BlockProcess
 	mr := miniredis.RunT(t)
 	rc := redis.NewClient(&redis.Options{Addr: mr.Addr()})
 
-	t.Cleanup(func() { _ = rc.Close() })
+	inspector := asynq.NewInspector(redisconn.ConnOpt(rc))
+
+	t.Cleanup(func() {
+		_ = inspector.Close()
+		_ = rc.Close()
+	})
 
 	stateManager, err := state.NewManager(log, &state.Config{
 		Storage: state.StorageConfig{Config: clickhouse.Config{Addr: "127.0.0.1:1"}, Table: "loop_test"},
@@ -68,10 +79,11 @@ func newLoopTestManager(t *testing.T, processors map[string]tracker.BlockProcess
 		state:               stateManager,
 		processors:          processors,
 		redisClient:         rc,
+		asynqInspector:      inspector,
 		network:             &ethereum.Network{Name: "loop_test"},
 		isLeader:            true,
 		queueHighWaterMarks: map[string]int{},
-	}
+	}, mr
 }
 
 // TestBlockProcessingDoesNotWaitOnSlowProcessor checks one processor's long ProcessNextBlock never holds up another's.
@@ -79,7 +91,7 @@ func TestBlockProcessingDoesNotWaitOnSlowProcessor(t *testing.T) {
 	slow := &countingProcessor{hold: make(chan struct{})}
 	fast := &countingProcessor{}
 
-	m := newLoopTestManager(t, map[string]tracker.BlockProcessor{"slow": slow, "fast": fast})
+	m, _ := newLoopTestManager(t, map[string]tracker.BlockProcessor{"slow": slow, "fast": fast})
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -115,7 +127,7 @@ func TestBlockProcessingStopsWhileProcessorIsBusy(t *testing.T) {
 	slow := &countingProcessor{hold: make(chan struct{})}
 	fast := &countingProcessor{}
 
-	m := newLoopTestManager(t, map[string]tracker.BlockProcessor{"slow": slow, "fast": fast})
+	m, _ := newLoopTestManager(t, map[string]tracker.BlockProcessor{"slow": slow, "fast": fast})
 
 	ctx, cancel := context.WithCancel(context.Background())
 	stop := make(chan struct{})
@@ -146,8 +158,27 @@ func TestBlockProcessingStopsWhileProcessorIsBusy(t *testing.T) {
 
 // TestHasProcessorMatchesRegisteredProcessors checks the manual queue API accepts every enabled processor, not only transaction_structlog.
 func TestHasProcessorMatchesRegisteredProcessors(t *testing.T) {
-	m := newLoopTestManager(t, map[string]tracker.BlockProcessor{"transaction_structlog_agg": &countingProcessor{}})
+	m, _ := newLoopTestManager(t, map[string]tracker.BlockProcessor{"transaction_structlog_agg": &countingProcessor{}})
 
 	require.True(t, m.HasProcessor("transaction_structlog_agg"))
 	require.False(t, m.HasProcessor("transaction_structlog"))
+}
+
+// TestQueueChecksReuseRedisConnection checks the backpressure check and queue monitoring reuse one Redis connection instead of dialing per call.
+func TestQueueChecksReuseRedisConnection(t *testing.T) {
+	m, mr := newLoopTestManager(t, map[string]tracker.BlockProcessor{"counting": &countingProcessor{}})
+
+	ctx := context.Background()
+
+	m.shouldSkipBlockProcessing(ctx, "counting")
+	m.monitorQueues(ctx)
+
+	connections := mr.TotalConnectionCount()
+
+	for range 10 {
+		m.shouldSkipBlockProcessing(ctx, "counting")
+		m.monitorQueues(ctx)
+	}
+
+	require.Equal(t, connections, mr.TotalConnectionCount())
 }
