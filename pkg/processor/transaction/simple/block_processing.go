@@ -180,7 +180,7 @@ func (p *Processor) ProcessBlock(ctx context.Context, block execution.Block) err
 		p.log.WithField("block", blockNumber.Uint64()).Debug("Block was recently processed, skipping")
 		common.BlockProcessingSkipped.WithLabelValues(p.network.Name, p.Name(), "recently_processed").Inc()
 
-		return fmt.Errorf("block %d was recently processed", blockNumber.Uint64())
+		return nil
 	}
 
 	// Handle empty blocks - mark complete immediately (no task tracking needed)

@@ -723,6 +723,14 @@ func (m *Manager) handleLeadershipGain(ctx context.Context) {
 	m.blockProcessMutex.Lock()
 	defer m.blockProcessMutex.Unlock()
 
+	select {
+	case <-m.stopChan:
+		m.log.Info("Gained leadership while stopping - not starting block processing")
+
+		return
+	default:
+	}
+
 	m.isLeader = true
 	m.log.Info("Gained leadership - starting block processing")
 
@@ -1393,21 +1401,7 @@ func (m *Manager) checkStaleBlocks(ctx context.Context, processorName string, pr
 		return
 	}
 
-	var completionTracker *tracker.BlockCompletionTracker
-
-	switch p := processor.(type) {
-	case *transaction_structlog.Processor:
-		completionTracker = p.GetCompletionTracker()
-	case *transaction_simple.Processor:
-		completionTracker = p.GetCompletionTracker()
-	case *transaction_structlog_agg.Processor:
-		completionTracker = p.GetCompletionTracker()
-	default:
-		m.log.WithField("processor", processorName).Warn("Unknown processor type for stale block detection")
-
-		return
-	}
-
+	completionTracker := processor.GetCompletionTracker()
 	if completionTracker == nil {
 		return
 	}

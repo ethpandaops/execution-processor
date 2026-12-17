@@ -14,6 +14,7 @@ import (
 
 	"github.com/ethpandaops/execution-processor/pkg/clickhouse"
 	"github.com/ethpandaops/execution-processor/pkg/ethereum"
+	"github.com/ethpandaops/execution-processor/pkg/processor/cryo"
 	"github.com/ethpandaops/execution-processor/pkg/processor/tracker"
 	transaction_simple "github.com/ethpandaops/execution-processor/pkg/processor/transaction/simple"
 	transaction_structlog "github.com/ethpandaops/execution-processor/pkg/processor/transaction/structlog"
@@ -40,6 +41,10 @@ func (p *countingProcessor) ProcessNextBlock(ctx context.Context) error {
 		}
 	}
 
+	return nil
+}
+
+func (p *countingProcessor) Stop(context.Context) error {
 	return nil
 }
 
@@ -85,6 +90,7 @@ func newLoopTestManager(t *testing.T, processors map[string]tracker.BlockProcess
 		asynqInspector:      inspector,
 		network:             &ethereum.Network{Name: "loop_test"},
 		isLeader:            true,
+		stopChan:            make(chan struct{}),
 		queueHighWaterMarks: map[string]int{},
 	}, mr
 }
@@ -186,11 +192,12 @@ func TestQueueChecksReuseRedisConnection(t *testing.T) {
 	require.Equal(t, connections, mr.TotalConnectionCount())
 }
 
-// TestStaleThresholdComesFromConfig checks each processor's blocks go stale after the configured staleThreshold, not the 5m default.
+// TestStaleThresholdComesFromConfig checks stale detection clears each processor's blocks after the configured staleThreshold, not the 5m default.
 func TestStaleThresholdComesFromConfig(t *testing.T) {
 	t.Parallel()
 
 	clickhouseConfig := clickhouse.Config{Addr: "127.0.0.1:1"}
+	cryoTempDir := t.TempDir()
 
 	for name, enable := range map[string]func(*Config){
 		transaction_structlog.ProcessorName: func(c *Config) {
@@ -201,6 +208,14 @@ func TestStaleThresholdComesFromConfig(t *testing.T) {
 		},
 		transaction_structlog_agg.ProcessorName: func(c *Config) {
 			c.TransactionStructlogAgg = transaction_structlog_agg.Config{Enabled: true, Table: "t", Config: clickhouseConfig}
+		},
+		"cryo_blocks": func(c *Config) {
+			c.Cryo = cryo.Config{
+				Enabled: true,
+				Config:  clickhouseConfig,
+				TempDir: cryoTempDir,
+				Groups:  []cryo.GroupConfig{{Name: "blocks", Enabled: true, Datatypes: []string{"blocks"}}},
+			}
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -232,4 +247,24 @@ func TestStaleThresholdComesFromConfig(t *testing.T) {
 			}, 10*time.Second, 100*time.Millisecond, "block was not cleared as stale")
 		})
 	}
+}
+
+// TestLeadershipGainedDuringStopStartsNoProcessing checks a node that becomes leader once Stop has begun starts no processing loop, since Stop would never end it.
+func TestLeadershipGainedDuringStopStartsNoProcessing(t *testing.T) {
+	processor := &countingProcessor{}
+
+	m, _ := newLoopTestManager(t, map[string]tracker.BlockProcessor{"counting": processor})
+	m.isLeader = false
+
+	require.NoError(t, m.Stop(context.Background()))
+
+	ctx, cancel := context.WithCancel(context.Background())
+
+	m.handleLeadershipGain(ctx)
+
+	require.Never(t, func() bool { return processor.calls.Load() > 0 }, 300*time.Millisecond, 10*time.Millisecond,
+		"a processing loop started after Stop")
+
+	cancel()
+	m.wg.Wait()
 }
