@@ -27,6 +27,7 @@ package processor
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/big"
 	"math/rand/v2"
@@ -204,6 +205,12 @@ func (m *Manager) Start(ctx context.Context) error {
 	// Initialize processors
 	if initErr := m.initializeProcessors(ctx); initErr != nil {
 		return fmt.Errorf("failed to initialize processors: %w", initErr)
+	}
+
+	for _, name := range m.state.LimiterExclusions() {
+		if _, ok := m.processors[name]; !ok {
+			m.log.WithField("processor", name).Warn("Limiter excludes a processor that is not running, so it changes nothing")
+		}
 	}
 
 	// Update asynq server with processor queues
@@ -621,6 +628,12 @@ func (m *Manager) processNextBlock(ctx context.Context, name string, processor t
 	startTime := time.Now()
 
 	if err := processor.ProcessNextBlock(ctx); err != nil {
+		if errors.Is(err, s.ErrNoMoreBlocks) {
+			m.log.WithField("processor", name).Debug("No more blocks to process")
+
+			return false
+		}
+
 		if isWaitingForBlockError(err) {
 			m.log.WithError(err).WithField("processor", name).Debug("Processor waiting for new block")
 		} else {

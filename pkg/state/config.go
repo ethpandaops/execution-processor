@@ -15,6 +15,9 @@ type LimiterConfig struct {
 	Enabled           bool `yaml:"enabled"`
 	clickhouse.Config `yaml:",inline"`
 	Table             string `yaml:"table"`
+	// Exclude lists the processors the limiter leaves uncapped, by name (for
+	// example transaction_simple). Every other processor is capped.
+	Exclude []string `yaml:"exclude"`
 }
 
 type Config struct {
