@@ -41,9 +41,7 @@ func (p *Processor) ProcessNextBlock(ctx context.Context) error {
 	nextBlock, err := p.stateManager.NextBlock(ctx, p.Name(), p.network.Name, p.processingMode, chainHead)
 	if err != nil {
 		if errors.Is(err, state.ErrNoMoreBlocks) {
-			p.log.Debug("no more blocks to process")
-
-			return nil
+			return err
 		}
 
 		return fmt.Errorf("failed to get next block: %w", err)

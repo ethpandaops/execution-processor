@@ -33,6 +33,9 @@ stateManager:
     addr: "localhost:9000"
     database: "default"
     table: "canonical_beacon_block"
+    # processors the limiter leaves uncapped, by name; every other processor is capped
+    # exclude:
+    #   - transaction_simple
 
 # Processor configuration (block discovery with leader election)
 processors:

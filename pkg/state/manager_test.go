@@ -751,3 +751,147 @@ func TestLimiterCache_NoNetworkSkipsRefresh(t *testing.T) {
 	// No queries should have been made
 	mockLimiter.AssertNotCalled(t, "QueryUInt64", mock.Anything, mock.Anything, mock.Anything)
 }
+
+func newLimitedManager(t *testing.T, lastProcessed *uint64, limiterMax *uint64, limiterErr error, uncapped ...string) (*Manager, *MockClickHouseClient) {
+	t.Helper()
+
+	ctx := context.Background()
+
+	storage := new(MockClickHouseClient)
+	storage.On("QueryUInt64", ctx, mock.AnythingOfType("string"), "block_number").Return(lastProcessed, nil)
+	storage.On("IsStorageEmpty", ctx, "test_table", mock.Anything).Return(true, nil).Maybe()
+
+	limiter := new(MockClickHouseClient)
+	if limiterErr != nil {
+		limiter.On("QueryUInt64", ctx, mock.AnythingOfType("string"), "block_number").Return(nil, limiterErr)
+	} else {
+		limiter.On("QueryUInt64", ctx, mock.AnythingOfType("string"), "block_number").Return(limiterMax, nil)
+	}
+
+	excluded := make(map[string]struct{}, len(uncapped))
+	for _, name := range uncapped {
+		excluded[name] = struct{}{}
+	}
+
+	return &Manager{
+		log:                logrus.New().WithField("test", t.Name()),
+		storageClient:      storage,
+		storageTable:       "test_table",
+		limiterEnabled:     true,
+		limiterClient:      limiter,
+		limiterTable:       "limiter_table",
+		uncappedProcessors: excluded,
+	}, limiter
+}
+
+func TestNextBlock_LimiterCapsForwardsProcessing(t *testing.T) {
+	tests := []struct {
+		name          string
+		lastProcessed *uint64
+		limiterMax    *uint64
+		limiterErr    error
+		uncapped      []string
+		expectedNext  *big.Int
+		expectedErr   error
+		expectAnyErr  bool
+	}{
+		{
+			name:          "next block within the limit is returned",
+			lastProcessed: uint64Ptr(900),
+			limiterMax:    uint64Ptr(1000),
+			expectedNext:  big.NewInt(901),
+		},
+		{
+			name:          "next block exactly at the limit is returned",
+			lastProcessed: uint64Ptr(999),
+			limiterMax:    uint64Ptr(1000),
+			expectedNext:  big.NewInt(1000),
+		},
+		{
+			name:          "next block well past the limit waits instead of running ahead",
+			lastProcessed: uint64Ptr(1100),
+			limiterMax:    uint64Ptr(1000),
+			expectedErr:   ErrNoMoreBlocks,
+		},
+		{
+			name:          "empty storage starts one below the limit",
+			lastProcessed: nil,
+			limiterMax:    uint64Ptr(1000),
+			expectedNext:  big.NewInt(999),
+		},
+		{
+			name:          "limiter with no payload block stops the processor",
+			lastProcessed: uint64Ptr(900),
+			limiterMax:    uint64Ptr(0),
+			expectAnyErr:  true,
+		},
+		{
+			name:          "unreadable limiter stops the processor",
+			lastProcessed: uint64Ptr(900),
+			limiterErr:    assert.AnError,
+			expectAnyErr:  true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			manager, _ := newLimitedManager(t, tt.lastProcessed, tt.limiterMax, tt.limiterErr, tt.uncapped...)
+
+			next, err := manager.NextBlock(context.Background(), "test_processor", "mainnet", "forwards", big.NewInt(2000))
+
+			switch {
+			case tt.expectAnyErr:
+				assert.Error(t, err)
+				assert.NotErrorIs(t, err, ErrNoMoreBlocks)
+				assert.Nil(t, next)
+			case tt.expectedErr != nil:
+				assert.ErrorIs(t, err, tt.expectedErr)
+				assert.Nil(t, next)
+			default:
+				assert.NoError(t, err)
+				assert.Equal(t, tt.expectedNext, next)
+			}
+		})
+	}
+}
+
+func TestNextBlock_ExcludedProcessorIsNotCapped(t *testing.T) {
+	manager, limiter := newLimitedManager(t, uint64Ptr(1100), uint64Ptr(1000), nil, "test_processor")
+
+	next, err := manager.NextBlock(context.Background(), "test_processor", "mainnet", "forwards", big.NewInt(2000))
+	assert.NoError(t, err)
+	assert.Equal(t, big.NewInt(1101), next)
+
+	blocks, err := manager.NextBlocks(context.Background(), "test_processor", "mainnet", "forwards", big.NewInt(2000), 3)
+	assert.NoError(t, err)
+	assert.Equal(t, []*big.Int{big.NewInt(1101), big.NewInt(1102), big.NewInt(1103)}, blocks)
+
+	limiter.AssertNotCalled(t, "QueryUInt64", mock.Anything, mock.Anything, mock.Anything)
+}
+
+func TestNextBlock_ExclusionOfAnotherProcessorStillCaps(t *testing.T) {
+	manager, _ := newLimitedManager(t, uint64Ptr(1100), uint64Ptr(1000), nil, "other_processor")
+
+	next, err := manager.NextBlock(context.Background(), "test_processor", "mainnet", "forwards", big.NewInt(2000))
+	assert.ErrorIs(t, err, ErrNoMoreBlocks)
+	assert.Nil(t, next)
+}
+
+func TestNextBlocks_LimiterCapsTheBatch(t *testing.T) {
+	manager, _ := newLimitedManager(t, uint64Ptr(995), uint64Ptr(1000), nil)
+
+	blocks, err := manager.NextBlocks(context.Background(), "test_processor", "mainnet", "forwards", big.NewInt(2000), 20)
+
+	assert.NoError(t, err)
+	assert.Equal(t, []*big.Int{big.NewInt(996), big.NewInt(997), big.NewInt(998), big.NewInt(999), big.NewInt(1000)}, blocks)
+}
+
+func TestGetHeadDistance_WaitingProcessorReportsItsDistance(t *testing.T) {
+	manager, _ := newLimitedManager(t, uint64Ptr(1100), uint64Ptr(1000), nil)
+
+	distance, headType, err := manager.GetHeadDistance(context.Background(), "test_processor", "mainnet", "forwards", big.NewInt(2000))
+
+	assert.NoError(t, err)
+	assert.Equal(t, "beacon_chain_head", headType)
+	assert.Equal(t, int64(-101), distance)
+}

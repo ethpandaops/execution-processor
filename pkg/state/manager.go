@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"sort"
 	"sync"
 	"time"
 
@@ -29,7 +30,9 @@ type Manager struct {
 	storageTable   string
 	limiterTable   string
 	limiterEnabled bool
-	network        string
+	// uncappedProcessors is the set of processors the limiter leaves uncapped.
+	uncappedProcessors map[string]struct{}
+	network            string
 
 	// Limiter cache fields
 	limiterCacheMu      sync.RWMutex
@@ -53,6 +56,11 @@ func NewManager(log logrus.FieldLogger, config *Config) (*Manager, error) {
 		storageClient:  storageClient,
 		storageTable:   config.Storage.Table,
 		limiterEnabled: config.Limiter.Enabled,
+	}
+
+	manager.uncappedProcessors = make(map[string]struct{}, len(config.Limiter.Exclude))
+	for _, name := range config.Limiter.Exclude {
+		manager.uncappedProcessors[name] = struct{}{}
 	}
 
 	// Create limiter client if enabled
@@ -195,37 +203,21 @@ func (s *Manager) NextBlock(ctx context.Context, processor, network, mode string
 		return nil, err
 	}
 
-	// If limiter is disabled or backwards mode, return progressive next block
-	// Limiter only applies to forwards processing to prevent exceeding beacon chain
-	if !s.limiterEnabled || mode == tracker.BACKWARDS_MODE {
+	// The limiter only caps forwards processing of the processors it covers.
+	if !s.limits(processor) || mode == tracker.BACKWARDS_MODE {
 		return progressiveNext, nil
 	}
 
-	// Get maximum allowed block from limiter (forwards mode only)
+	// Fail closed: a processor the limiter covers must never pass the limit,
+	// so a limiter that cannot be read stops it until the read succeeds.
 	maxAllowed, err := s.getLimiterMaxBlock(ctx, network)
 	if err != nil {
-		s.log.WithFields(logrus.Fields{
-			"processor": processor,
-			"network":   network,
-			"error":     err,
-		}).Warn("Failed to get limiter max block, falling back to progressive next block")
-
-		// Intentionally fall back to progressive processing when limiter fails
-		// This provides resilience when beacon chain data is unavailable
-		return progressiveNext, nil //nolint:nilerr // we want to continue processing even if limiter fails
+		return nil, fmt.Errorf("failed to get limiter max block: %w", err)
 	}
 
-	// Use isEmpty from getProgressiveNextBlock
-	isStorageEmpty := isEmpty
-
 	// If storage is empty, start with max(0, maxAllowed - 1) to allow initial processing
-	if isStorageEmpty && maxAllowed.Int64() > 0 {
-		startBlockValue := maxAllowed.Int64() - 1
-		if startBlockValue < 0 {
-			startBlockValue = 0
-		}
-
-		startBlock := big.NewInt(startBlockValue)
+	if isEmpty && maxAllowed.Int64() > 0 {
+		startBlock := big.NewInt(maxAllowed.Int64() - 1)
 
 		s.log.WithFields(logrus.Fields{
 			"processor":   processor,
@@ -238,7 +230,6 @@ func (s *Manager) NextBlock(ctx context.Context, processor, network, mode string
 		return startBlock, nil
 	}
 
-	// Return minimum of progressive next and limiter max
 	if progressiveNext.Cmp(maxAllowed) <= 0 {
 		s.log.WithFields(logrus.Fields{
 			"processor":   processor,
@@ -251,30 +242,37 @@ func (s *Manager) NextBlock(ctx context.Context, processor, network, mode string
 		return progressiveNext, nil
 	}
 
-	// Check if we've already processed the limiter max block to avoid infinite reprocessing
-	// If progressive next is exactly limiter_max + 1, it means we've already processed limiter_max
-	if progressiveNext.Cmp(big.NewInt(maxAllowed.Int64()+1)) == 0 {
-		s.log.WithFields(logrus.Fields{
-			"processor":   processor,
-			"network":     network,
-			"limiter_max": maxAllowed.String(),
-			"progressive": progressiveNext.String(),
-		}).Info("Caught up to beacon chain execution payload limit, no new blocks to process")
-
-		return nil, ErrNoMoreBlocks
-	}
-
-	// Progressive next is greater than limiter max but not caught up
-	// This happens when limiter advances - continue sequential processing to avoid gaps
 	s.log.WithFields(logrus.Fields{
 		"processor":   processor,
 		"network":     network,
-		"progressive": progressiveNext.String(),
 		"limiter_max": maxAllowed.String(),
-		"next_block":  progressiveNext.String(),
-	}).Warn("Progressive next block exceeds current limiter max, continuing sequential processing to avoid gaps")
+		"progressive": progressiveNext.String(),
+	}).Debug("Next block is past the limiter max, waiting for the limiter to reach it")
 
-	return progressiveNext, nil
+	return nil, ErrNoMoreBlocks
+}
+
+// limits reports whether the limiter caps the processor.
+func (s *Manager) limits(processor string) bool {
+	if !s.limiterEnabled {
+		return false
+	}
+
+	_, uncapped := s.uncappedProcessors[processor]
+
+	return !uncapped
+}
+
+// LimiterExclusions returns the processors the limiter leaves uncapped.
+func (s *Manager) LimiterExclusions() []string {
+	names := make([]string, 0, len(s.uncappedProcessors))
+	for name := range s.uncappedProcessors {
+		names = append(names, name)
+	}
+
+	sort.Strings(names)
+
+	return names
 }
 
 // NextBlocks returns up to `count` sequential block numbers starting from what NextBlock returns.
@@ -302,11 +300,13 @@ func (s *Manager) NextBlocks(
 	// Get limiter max for forwards mode capping
 	var limiterMax *big.Int
 
-	if s.limiterEnabled && mode != tracker.BACKWARDS_MODE {
-		if maxAllowed, err := s.getLimiterMaxBlock(ctx, network); err == nil {
-			limiterMax = maxAllowed
+	if s.limits(processor) && mode != tracker.BACKWARDS_MODE {
+		maxAllowed, err := s.getLimiterMaxBlock(ctx, network)
+		if err != nil {
+			return nil, fmt.Errorf("failed to get limiter max block: %w", err)
 		}
-		// On error, proceed without limiter cap (same resilience pattern as NextBlock)
+
+		limiterMax = maxAllowed
 	}
 
 	// Generate sequential block numbers
@@ -884,11 +884,18 @@ func (s *Manager) IsBlockComplete(ctx context.Context, blockNumber uint64, netwo
 
 // GetHeadDistance calculates the distance between current processing block and the relevant head.
 func (s *Manager) GetHeadDistance(ctx context.Context, processor, network, mode string, executionHead *big.Int) (distance int64, headType string, err error) {
-	// Get the current processing block (what would be next to process)
-	currentBlock, err := s.NextBlock(ctx, processor, network, mode, executionHead)
+	// The distance is measured from the processor's progress, not from NextBlock,
+	// which reports no block at all while a capped processor waits at the limit.
+	var currentBlock *big.Int
+
+	if mode == tracker.BACKWARDS_MODE {
+		currentBlock, err = s.getProgressiveNextBlockBackwards(ctx, processor, network, executionHead)
+	} else {
+		currentBlock, _, err = s.getProgressiveNextBlock(ctx, processor, network, executionHead)
+	}
+
 	if err != nil {
 		if errors.Is(err, ErrNoMoreBlocks) {
-			// If no more blocks, distance is 0
 			return 0, "", nil
 		}
 
@@ -899,9 +906,7 @@ func (s *Manager) GetHeadDistance(ctx context.Context, processor, network, mode 
 		return 0, "", nil
 	}
 
-	// Determine which head to use based on limiter status and mode
-	if !s.limiterEnabled || mode == tracker.BACKWARDS_MODE {
-		// Use execution node head
+	if !s.limits(processor) || mode == tracker.BACKWARDS_MODE {
 		if executionHead == nil {
 			return 0, "", fmt.Errorf("execution head not available")
 		}
@@ -910,49 +915,32 @@ func (s *Manager) GetHeadDistance(ctx context.Context, processor, network, mode 
 		headType = "execution_head"
 
 		s.log.WithFields(logrus.Fields{
-			"processor":       processor,
-			"network":         network,
-			"mode":            mode,
-			"current_block":   currentBlock.String(),
-			"execution_head":  executionHead.String(),
-			"distance":        distance,
-			"limiter_enabled": s.limiterEnabled,
+			"processor":      processor,
+			"network":        network,
+			"mode":           mode,
+			"current_block":  currentBlock.String(),
+			"execution_head": executionHead.String(),
+			"distance":       distance,
 		}).Debug("Calculated head distance using execution node head")
 
 		return distance, headType, nil
 	}
 
-	// Use beacon chain limiter head (forwards mode with limiter enabled)
 	beaconHead, err := s.getLimiterMaxBlock(ctx, network)
 	if err != nil {
-		s.log.WithFields(logrus.Fields{
-			"processor": processor,
-			"network":   network,
-			"error":     err,
-		}).Warn("Failed to get beacon chain head for distance calculation, falling back to execution head")
-
-		// Fallback to execution head if beacon chain is unavailable
-		if executionHead == nil {
-			return 0, "", fmt.Errorf("both beacon and execution heads unavailable")
-		}
-
-		distance = executionHead.Int64() - currentBlock.Int64()
-		headType = "execution_head_fallback"
-
-		return distance, headType, nil
+		return 0, "", fmt.Errorf("failed to get limiter max block: %w", err)
 	}
 
 	distance = beaconHead.Int64() - currentBlock.Int64()
 	headType = "beacon_chain_head"
 
 	s.log.WithFields(logrus.Fields{
-		"processor":       processor,
-		"network":         network,
-		"mode":            mode,
-		"current_block":   currentBlock.String(),
-		"beacon_head":     beaconHead.String(),
-		"distance":        distance,
-		"limiter_enabled": s.limiterEnabled,
+		"processor":     processor,
+		"network":       network,
+		"mode":          mode,
+		"current_block": currentBlock.String(),
+		"beacon_head":   beaconHead.String(),
+		"distance":      distance,
 	}).Debug("Calculated head distance using beacon chain head")
 
 	return distance, headType, nil
@@ -1045,7 +1033,7 @@ func (s *Manager) queryLimiterMaxBlock(ctx context.Context, network string) (*bi
 	}
 
 	if blockNumber == nil || *blockNumber == 0 {
-		return big.NewInt(0), nil
+		return nil, fmt.Errorf("%s has no execution payload block for network %s", s.limiterTable, network)
 	}
 
 	return new(big.Int).SetUint64(*blockNumber), nil
