@@ -1135,6 +1135,36 @@ func TestBuildCallFrames_TracedPrecompileCalls(t *testing.T) {
 	}
 }
 
+// TestBuildCallFrames_StateGasReturnedByCall checks frame gas on Amsterdam rules, where the gas left does not
+// add up to the gas used. The second call spends state gas (EIP-8037) that the first one's slot gave back, so
+// neither its gas nor its caller's falls by the 97,920 state gas its SSTORE is charged.
+func TestBuildCallFrames_StateGasReturnedByCall(t *testing.T) {
+	trace := &execution.TraceTransaction{
+		PrecompilesTraced: true,
+		Structlogs: []execution.StructLog{
+			{Op: "SSTORE", Depth: 1, Gas: 500000, GasCost: 12100, GasUsed: 12100},
+			{Op: "DELEGATECALL", Depth: 1, Gas: 389980, GasCost: 386000, GasUsed: 113120, CallToAddress: addrPtr("0x00000000000000000000000000000000c0ffee01")},
+			{Op: "SSTORE", Depth: 2, Gas: 383000, GasCost: 100, GasUsed: 100},
+			{Op: "SSTORE", Depth: 2, Gas: 382900, GasCost: 12100, GasUsed: 110020},
+			{Op: "STOP", Depth: 2, Gas: 370800},
+			{Op: "STOP", Depth: 1, Gas: 374780},
+		},
+	}
+
+	gas := make(map[uint32][2]uint64)
+
+	for _, row := range (&Processor{}).buildCallFrames(trace, precompileTestTx{}) {
+		if row.Operation == "" {
+			gas[row.CallFrameID] = [2]uint64{row.Gas, row.GasCumulative}
+		}
+	}
+
+	assert.Equal(t, map[uint32][2]uint64{
+		0: {12100 + 3000, 12100 + 113120},
+		1: {110120, 110120},
+	}, gas)
+}
+
 func TestBuildCallFrames_RPCPrecompileCalls(t *testing.T) {
 	// RPC traces carry stacks: the input size is the CALL's argsLength, which sits one slot deeper
 	// for CALL than for STATICCALL, and the outcome is the value the call pushed.
