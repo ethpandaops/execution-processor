@@ -122,7 +122,7 @@ func (fa *FrameAggregator) ProcessStructlog(
 		acc = &FrameAccumulator{
 			CallFrameID:      frameID,
 			CallFramePath:    framePath,
-			FirstOpcodeIndex: uint32(index), //nolint:gosec // index is bounded
+			FirstOpcodeIndex: uint32(index),    //nolint:gosec // index is bounded
 			Depth:            uint32(sl.Depth), //nolint:gosec // depth is bounded by EVM
 			Precompile:       sl.Precompile,
 			OpcodeStats:      make(map[string]*OpcodeStats),
