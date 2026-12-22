@@ -61,9 +61,7 @@ type FrameAccumulator struct {
 	CallFrameID      uint32
 	CallFramePath    []uint32 // Path from root to this frame
 	FirstOpcodeIndex uint32
-	FirstGas         uint64 // Gas at first opcode
-	LastGas          uint64 // Gas at last opcode
-	LastGasUsed      uint64 // GasUsed of last opcode
+	GasCumulative    uint64 // SUM(gas_used) of the frame's opcodes - includes child frame gas
 	OpcodeCount      uint64
 	ErrorCount       uint64
 	MaxRefund        uint64
@@ -125,7 +123,6 @@ func (fa *FrameAggregator) ProcessStructlog(
 			CallFrameID:      frameID,
 			CallFramePath:    framePath,
 			FirstOpcodeIndex: uint32(index), //nolint:gosec // index is bounded
-			FirstGas:         sl.Gas,
 			Depth:            uint32(sl.Depth), //nolint:gosec // depth is bounded by EVM
 			Precompile:       sl.Precompile,
 			OpcodeStats:      make(map[string]*OpcodeStats),
@@ -196,8 +193,9 @@ func (fa *FrameAggregator) ProcessStructlog(
 		}
 	}
 
-	acc.LastGas = sl.Gas
-	acc.LastGasUsed = gasUsed
+	// The gas left at the frame's first and last opcode does not give this sum: from Amsterdam a
+	// child can hand the frame more gas than it took (EIP-8037 state-gas refills).
+	acc.GasCumulative += gasUsed
 
 	// Track errors (for frame total)
 	if sl.Error != nil && *sl.Error != "" {
@@ -230,21 +228,7 @@ func (fa *FrameAggregator) Finalize(trace *execution.TraceTransaction, intrinsic
 	// Estimate capacity: 1 summary row per frame + average ~10 unique opcodes per frame
 	rows := make([]CallFrameRow, 0, len(fa.frames)*11)
 
-	// First pass: compute gas_cumulative for each frame
-	gasCumulative := make(map[uint32]uint64, len(fa.frames))
-	for _, frameID := range fa.frameList {
-		acc := fa.frames[frameID]
-		// gas_cumulative = first_gas - last_gas + last_gas_used
-		// This accounts for all gas consumed within this frame and its children
-		if acc.FirstGas >= acc.LastGas {
-			gasCumulative[frameID] = acc.FirstGas - acc.LastGas + acc.LastGasUsed
-		} else {
-			// Edge case: shouldn't happen in valid traces
-			gasCumulative[frameID] = acc.LastGasUsed
-		}
-	}
-
-	// Second pass: compute gas (self) for each frame and emit rows
+	// Compute gas (self) for each frame and emit rows
 	for _, frameID := range fa.frameList {
 		acc := fa.frames[frameID]
 
@@ -256,13 +240,13 @@ func (fa *FrameAggregator) Finalize(trace *execution.TraceTransaction, intrinsic
 			if len(otherAcc.CallFramePath) == len(acc.CallFramePath)+1 {
 				// Check if this frame is the parent
 				if isParentOf(acc.CallFramePath, otherAcc.CallFramePath) {
-					childGasSum += gasCumulative[otherFrameID]
+					childGasSum += otherAcc.GasCumulative
 				}
 			}
 		}
 
 		// gas = gas_cumulative - sum(children.gas_cumulative)
-		gasSum := gasCumulative[frameID]
+		gasSum := acc.GasCumulative
 
 		var gasSelf uint64
 
@@ -295,7 +279,7 @@ func (fa *FrameAggregator) Finalize(trace *execution.TraceTransaction, intrinsic
 			OpcodeCount:       acc.OpcodeCount,
 			ErrorCount:        acc.ErrorCount,
 			Gas:               gasSelf,
-			GasCumulative:     gasCumulative[frameID],
+			GasCumulative:     acc.GasCumulative,
 			MinDepth:          depth, // For summary row, min/max depth = frame depth
 			MaxDepth:          depth,
 			Precompile:        acc.Precompile,
