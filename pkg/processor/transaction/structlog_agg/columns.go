@@ -43,6 +43,7 @@ type Columns struct {
 	MaxDepth            proto.ColUInt32 // Per-opcode: MAX(depth); summary: same as Depth
 	GasRefund           *proto.ColNullable[uint64]
 	IntrinsicGas        *proto.ColNullable[uint64]
+	StateGas            *proto.ColNullable[uint64]
 	MemWordsSumBefore   proto.ColUInt64
 	MemWordsSumAfter    proto.ColUInt64
 	MemWordsSqSumBefore proto.ColUInt64
@@ -63,6 +64,7 @@ func NewColumns() *Columns {
 		TargetAddress:       new(proto.ColStr).Nullable(),
 		GasRefund:           new(proto.ColUInt64).Nullable(),
 		IntrinsicGas:        new(proto.ColUInt64).Nullable(),
+		StateGas:            new(proto.ColUInt64).Nullable(),
 		PrecompileSuccess:   new(proto.ColBool).Nullable(),
 		PrecompileInputSize: new(proto.ColUInt32).Nullable(),
 		PrecompileInput:     new(proto.ColStr).Nullable(),
@@ -90,6 +92,7 @@ func (c *Columns) Append(
 	maxDepth uint32,
 	gasRefund uint64,
 	intrinsicGas *uint64,
+	stateGas *uint64,
 	memWordsSumBefore uint64,
 	memWordsSumAfter uint64,
 	memWordsSqSumBefore uint64,
@@ -118,6 +121,7 @@ func (c *Columns) Append(
 	c.MaxDepth.Append(maxDepth)
 	c.GasRefund.Append(proto.NewNullable(gasRefund))
 	c.IntrinsicGas.Append(nullableUint64(intrinsicGas))
+	c.StateGas.Append(nullableUint64(stateGas))
 	c.MemWordsSumBefore.Append(memWordsSumBefore)
 	c.MemWordsSumAfter.Append(memWordsSumAfter)
 	c.MemWordsSqSumBefore.Append(memWordsSqSumBefore)
@@ -149,6 +153,7 @@ func (c *Columns) Reset() {
 	c.MaxDepth.Reset()
 	c.GasRefund.Reset()
 	c.IntrinsicGas.Reset()
+	c.StateGas.Reset()
 	c.MemWordsSumBefore.Reset()
 	c.MemWordsSumAfter.Reset()
 	c.MemWordsSqSumBefore.Reset()
@@ -183,6 +188,7 @@ func (c *Columns) Input() proto.Input {
 		{Name: "max_depth", Data: &c.MaxDepth},
 		{Name: "gas_refund", Data: c.GasRefund},
 		{Name: "intrinsic_gas", Data: c.IntrinsicGas},
+		{Name: "state_gas", Data: c.StateGas},
 		{Name: "memory_words_sum_before", Data: &c.MemWordsSumBefore},
 		{Name: "memory_words_sum_after", Data: &c.MemWordsSumAfter},
 		{Name: "memory_words_sq_sum_before", Data: &c.MemWordsSqSumBefore},

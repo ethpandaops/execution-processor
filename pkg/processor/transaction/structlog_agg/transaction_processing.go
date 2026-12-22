@@ -83,8 +83,6 @@ func (p *Processor) buildCallFrames(trace *execution.TraceTransaction, tx execut
 			CallType:      "", // Root frame has no initiating CALL opcode
 			Operation:     "", // Summary row
 			OpcodeCount:   0,
-			Gas:           0,
-			GasCumulative: 0,
 			MinDepth:      0,
 			MaxDepth:      0,
 		}
@@ -102,8 +100,13 @@ func (p *Processor) buildCallFrames(trace *execution.TraceTransaction, tx execut
 			rootFrame.ErrorCount = 0
 		}
 
-		intrinsicGas := computeIntrinsicGas(tx)
+		intrinsicGas := computeIntrinsicGas(tx, trace.Amsterdam)
 		rootFrame.IntrinsicGas = &intrinsicGas
+
+		if trace.Amsterdam {
+			rootFrame.StateGas = new(uint64)
+			rootFrame.addTopLevelGas(trace)
+		}
 
 		rootFrame.Precompile = rootPrecompileCall(trace, tx)
 
@@ -143,7 +146,7 @@ func (p *Processor) buildCallFrames(trace *execution.TraceTransaction, tx execut
 	}
 
 	// Classify cold vs warm access for each opcode.
-	coldCounts := structlog.ClassifyColdAccess(trace.Structlogs, gasSelf, memExpGas, trace.PrecompilesTraced)
+	coldCounts := structlog.ClassifyColdAccess(trace.Structlogs, gasSelf, memExpGas, trace.PrecompilesTraced, trace.Amsterdam)
 
 	// Initialize frame aggregator
 	aggregator := NewFrameAggregator()
@@ -240,7 +243,7 @@ func (p *Processor) buildCallFrames(trace *execution.TraceTransaction, tx execut
 		aggregator.SetRootTargetAddress(&addr)
 	}
 
-	return aggregator.Finalize(trace, computeIntrinsicGas(tx))
+	return aggregator.Finalize(trace, computeIntrinsicGas(tx, trace.Amsterdam))
 }
 
 // getTransactionTrace gets the trace for a transaction.

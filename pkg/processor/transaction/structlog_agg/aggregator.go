@@ -25,6 +25,7 @@ type CallFrameRow struct {
 	MaxDepth          uint32  // Per-opcode: MAX(depth); summary: same as Depth
 	GasRefund         uint64  // Max refund from trace (0 for failed txs, per-opcode rows, and non-root frames)
 	IntrinsicGas      *uint64 // Root frame only, from computeIntrinsicGas
+	StateGas          *uint64 // State gas (EIP-8037) in Gas, nil for a trace that is not from Amsterdam
 
 	// Resource gas building blocks.
 	MemWordsSumBefore   uint64
@@ -38,11 +39,20 @@ type CallFrameRow struct {
 	Precompile *execution.PrecompileCall
 }
 
+// addTopLevelGas adds what an Amsterdam transaction pays outside its opcodes to its root frame's
+// summary row, so that the row's gas and the intrinsic gas together are all the transaction used.
+func (r *CallFrameRow) addTopLevelGas(trace *execution.TraceTransaction) {
+	r.Gas += trace.TopLevelGas
+	r.GasCumulative += trace.TopLevelGas
+	*r.StateGas += trace.TopLevelStateGas
+}
+
 // OpcodeStats tracks gas and count for a specific opcode within a frame.
 type OpcodeStats struct {
 	Count         uint64
 	Gas           uint64 // SUM(gas_self) - excludes child frame gas
 	GasCumulative uint64 // SUM(gas_used) - includes child frame gas for CALL/CREATE
+	StateGas      uint64 // SUM(state_gas) - the state gas in Gas
 	ErrorCount    uint64
 	MinDepth      uint32
 	MaxDepth      uint32
@@ -167,6 +177,7 @@ func (fa *FrameAggregator) ProcessStructlog(
 		stats.Count++
 		stats.Gas += gasSelf           // SUM(gas_self) - excludes child frame gas
 		stats.GasCumulative += gasUsed // SUM(gas_used) - includes child frame gas
+		stats.StateGas += sl.StateGas
 
 		// Accumulate resource gas building blocks.
 		wb := uint64(memWordsBefore)
@@ -285,8 +296,21 @@ func (fa *FrameAggregator) Finalize(trace *execution.TraceTransaction, intrinsic
 			Precompile:        acc.Precompile,
 		}
 
+		if trace.Amsterdam {
+			var stateGas uint64
+			for _, stats := range acc.OpcodeStats {
+				stateGas += stats.StateGas
+			}
+
+			summaryRow.StateGas = &stateGas
+		}
+
 		// Root frame: compute gas refund and intrinsic gas
 		if frameID == 0 {
+			if trace.Amsterdam {
+				summaryRow.addTopLevelGas(trace)
+			}
+
 			// Check trace.Failed to detect transaction failure from REVERT opcodes.
 			// REVERT executes successfully (no opcode error), but causes transaction failure.
 			// Individual opcode errors (like "out of gas") are already counted via acc.ErrorCount.
@@ -342,6 +366,11 @@ func (fa *FrameAggregator) Finalize(trace *execution.TraceTransaction, intrinsic
 				MemExpansionGas:     stats.MemExpansionGas,
 				ColdAccessCount:     stats.ColdCount,
 			}
+
+			if trace.Amsterdam {
+				opcodeRow.StateGas = &stats.StateGas
+			}
+
 			rows = append(rows, opcodeRow)
 		}
 	}
@@ -384,28 +413,62 @@ func mapOpcodeToCallType(op string) string {
 	}
 }
 
-// Intrinsic gas costs, charged before the EVM runs (go-ethereum params names in brackets).
+// intrinsicPrices is a fork's intrinsic gas, charged before the EVM runs. Calldata and initcode
+// words cost the same on every fork.
+type intrinsicPrices struct {
+	base            uint64 // every transaction
+	creation        uint64 // added for a contract creation
+	call            uint64 // added for a call to an account other than the sender
+	callValue       uint64 // added on top of call when the call sends value
+	accessListEntry uint64 // per access list address
+	accessListKey   uint64 // per access list storage key
+	authorization   uint64 // per EIP-7702 authorization
+}
+
 const (
-	txGas                     = 21000 // [TxGas]
-	txGasContractCreation     = 53000 // [TxGasContractCreation]
-	txDataZeroGas             = 4     // [TxDataZeroGas]
-	txDataNonZeroGas          = 16    // [TxDataNonZeroGasEIP2028]
-	initCodeWordGas           = 2     // [InitCodeWordGas], EIP-3860
-	txAccessListAddressGas    = 2400  // [TxAccessListAddressGas], EIP-2930
-	txAccessListStorageKeyGas = 1900  // [TxAccessListStorageKeyGas], EIP-2930
-	txAuthorizationGas        = 25000 // [CallNewAccountGas], EIP-7702 PER_EMPTY_ACCOUNT_COST
+	txDataZeroGas    = 4
+	txDataNonZeroGas = 16 // EIP-2028
+	initCodeWordGas  = 2  // EIP-3860
+)
+
+var (
+	shanghaiPrices = intrinsicPrices{
+		base:            21000,
+		creation:        32000,
+		accessListEntry: 2400,  // EIP-2930
+		accessListKey:   1900,  // EIP-2930
+		authorization:   25000, // EIP-7702 PER_EMPTY_ACCOUNT_COST
+	}
+
+	amsterdamPrices = intrinsicPrices{
+		base:            12000,        // EIP-2780 TX_BASE_COST
+		creation:        12000,        // EIP-8038 CREATE_ACCESS
+		call:            3000,         // EIP-8038 COLD_ACCOUNT_ACCESS
+		callValue:       6000,         // EIP-2780 TX_VALUE_COST
+		accessListEntry: 2900 + 20*64, // EIP-8038, and EIP-7981 for its 20 bytes
+		accessListKey:   2000 + 32*64, // EIP-8038, and EIP-7981 for its 32 bytes
+		authorization:   7816,         // EIP-8037 EXECUTION_PER_AUTH_BASE_COST
+	}
 )
 
 // computeIntrinsicGas returns the gas a transaction pays before the EVM runs, from the
 // transaction alone: the base cost, calldata, EIP-3860 initcode words, the EIP-2930 access
 // list and EIP-7702 authorizations. It assumes Shanghai or later rules.
 //
-// Refunds and the EIP-7623 calldata floor (Prague and later) apply after execution and are
+// Refunds and the calldata floor (EIP-7623, Prague and later) apply after execution and are
 // not part of it:
 //
 //	receipt_gas = max(intrinsic + gas_cumulative - min(gas_refund, (intrinsic + gas_cumulative) / 5), floor)
-//	floor       = 21000 + 10 * (zero_bytes + 4 * nonzero_bytes)
-func computeIntrinsicGas(tx execution.Transaction) uint64 {
+//	floor       = 21000 + 10 * (zero_bytes + 4 * nonzero_bytes) before Amsterdam
+//
+// From Amsterdam the floor is base, creation, call and callValue as in the intrinsic gas, plus 64 per
+// byte of calldata and of the access list (EIP-2780, EIP-7976, EIP-7981).
+func computeIntrinsicGas(tx execution.Transaction, amsterdam bool) uint64 {
+	prices := shanghaiPrices
+	if amsterdam {
+		prices = amsterdamPrices
+	}
+
 	data := tx.Data()
 
 	var nonZero uint64
@@ -417,19 +480,23 @@ func computeIntrinsicGas(tx execution.Transaction) uint64 {
 	}
 
 	zero := uint64(len(data)) - nonZero
-	gas := zero*txDataZeroGas + nonZero*txDataNonZeroGas
+	gas := prices.base + zero*txDataZeroGas + nonZero*txDataNonZeroGas
 
-	if tx.To() == nil {
-		gas += txGasContractCreation + (uint64(len(data))+31)/32*initCodeWordGas
-	} else {
-		gas += txGas
+	if to := tx.To(); to == nil {
+		gas += prices.creation + (uint64(len(data))+31)/32*initCodeWordGas
+	} else if amsterdam && *to != tx.From() {
+		gas += prices.call
+
+		if value := tx.Value(); value != nil && value.Sign() != 0 {
+			gas += prices.callValue
+		}
 	}
 
 	for _, tuple := range tx.AccessList() {
-		gas += txAccessListAddressGas + uint64(len(tuple.StorageKeys))*txAccessListStorageKeyGas
+		gas += prices.accessListEntry + uint64(len(tuple.StorageKeys))*prices.accessListKey
 	}
 
-	return gas + uint64(tx.AuthorizationCount())*txAuthorizationGas //nolint:gosec // a count is never negative
+	return gas + uint64(tx.AuthorizationCount())*prices.authorization //nolint:gosec // a count is never negative
 }
 
 // SetRootTargetAddress sets the target address for the root frame (frame ID 0).

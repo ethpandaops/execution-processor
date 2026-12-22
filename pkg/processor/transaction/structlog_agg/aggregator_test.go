@@ -1,6 +1,7 @@
 package structlog_agg
 
 import (
+	"math/big"
 	"testing"
 	"time"
 
@@ -1012,7 +1013,7 @@ func TestColumns_ResourceGasFields(t *testing.T) {
 	cols.Append(
 		now, 100, "0xabc", 0,
 		0, nil, []uint32{0}, 0, nil, "", "SLOAD",
-		1, 0, 2100, 2100, 0, 0, 0, nil,
+		1, 0, 2100, 2100, 0, 0, 0, nil, nil,
 		10, 20, 100, 400, 0, 3, // resource gas fields
 		nil,
 		"mainnet",
@@ -1029,7 +1030,7 @@ func TestColumns_ResourceGasFields(t *testing.T) {
 	cols.Append(
 		now, 101, "0xdef", 1,
 		1, nil, []uint32{0, 1}, 1, nil, "CALL", "MSTORE",
-		2, 0, 6, 6, 1, 1, 0, nil,
+		2, 0, 6, 6, 1, 1, 0, nil, nil,
 		5, 8, 25, 64, 0, 0,
 		nil,
 		"mainnet",
@@ -1245,7 +1246,7 @@ func TestColumns_PrecompileFields(t *testing.T) {
 		{Success: true, GasUsed: 200, InputSize: 0, Input: []byte{}},
 		{Success: true, GasUsed: 200, InputSize: 3, Input: []byte{0x00, 0xab, 0x10}},
 	} {
-		cols.Append(now, 1, "0xabc", 0, 1, nil, []uint32{0, 1}, 1, nil, "STATICCALL", "", 0, 0, 0, 0, 1, 1, 0, nil, 0, 0, 0, 0, 0, 0, call, "mainnet")
+		cols.Append(now, 1, "0xabc", 0, 1, nil, []uint32{0, 1}, 1, nil, "STATICCALL", "", 0, 0, 0, 0, 1, 1, 0, nil, nil, 0, 0, 0, 0, 0, 0, call, "mainnet")
 	}
 
 	assert.Equal(t, []proto.Nullable[bool]{proto.Null[bool](), proto.NewNullable(false), proto.NewNullable(true), proto.NewNullable(true)}, columnRows(cols.PrecompileSuccess))
@@ -1267,4 +1268,118 @@ func columnRows[T any](col *proto.ColNullable[T]) []proto.Nullable[T] {
 	}
 
 	return rows
+}
+
+// forkTx is a transaction as its intrinsic gas sees it.
+type forkTx struct {
+	execution.Transaction
+
+	to             *execution.Address
+	value          int64
+	data           []byte
+	accessList     []execution.AccessTuple
+	authorizations int
+}
+
+var forkTxSender = execution.Address{0: 0xaa}
+
+func (tx forkTx) From() execution.Address             { return forkTxSender }
+func (tx forkTx) To() *execution.Address              { return tx.to }
+func (tx forkTx) Value() *big.Int                     { return big.NewInt(tx.value) }
+func (tx forkTx) Data() []byte                        { return tx.data }
+func (tx forkTx) AccessList() []execution.AccessTuple { return tx.accessList }
+func (tx forkTx) AuthorizationCount() int             { return tx.authorizations }
+
+func TestBuildCallFrames_IntrinsicGasFollowsTheFork(t *testing.T) {
+	// The Amsterdam values are what hoodi charged transactions of these shapes from block 4219717,
+	// less the authorization's ACCOUNT_WRITE (9000), which is not intrinsic.
+	other := &execution.Address{0: 0xbb}
+	accessList := func(entries, keys int) []execution.AccessTuple {
+		list := make([]execution.AccessTuple, entries)
+		list[0].StorageKeys = make([]execution.Hash, keys)
+
+		return list
+	}
+
+	tests := []struct {
+		name          string
+		tx            forkTx
+		before, after uint64
+	}{
+		{"to itself (0x6f97b07e)", forkTx{to: &forkTxSender}, 21000, 12000},
+		{"value to itself (0xfb2b3d08)", forkTx{to: &forkTxSender, value: 1}, 21000, 12000},
+		{"call without value", forkTx{to: other}, 21000, 15000},
+		{"value transfer (0xea2e457d)", forkTx{to: other, value: 1}, 21000, 21000},
+		{"calldata", forkTx{to: other, data: []byte{0, 1, 2}}, 21036, 15036},
+		{"creation of 33 bytes with value", forkTx{value: 1, data: make([]byte, 33)}, 53136, 24136},
+		{"access list (0x66522567)", forkTx{to: other, accessList: accessList(1, 1)}, 25300, 23228},
+		{"access list (0xf0738be8)", forkTx{to: other, accessList: accessList(1, 5)}, 32900, 39420},
+		{"authorization (0xe6c8d337)", forkTx{to: &forkTxSender, authorizations: 1}, 46000, 19816},
+		{"authorization and access list (0x6936f5bd)", forkTx{to: other, accessList: accessList(2, 2), authorizations: 1}, 54600, 39272},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, logs := range [][]execution.StructLog{nil, {{Op: "STOP", Depth: 1}}} {
+				before := getSummaryRow((&Processor{}).buildCallFrames(&execution.TraceTransaction{Structlogs: logs}, tt.tx), 0)
+				require.Equal(t, tt.before, *before.IntrinsicGas)
+
+				after := getSummaryRow((&Processor{}).buildCallFrames(&execution.TraceTransaction{Amsterdam: true, Structlogs: logs}, tt.tx), 0)
+				require.Equal(t, tt.after, *after.IntrinsicGas)
+			}
+		})
+	}
+}
+
+func TestBuildCallFrames_AmsterdamStateGas(t *testing.T) {
+	// A nested call creates a slot (97,920 state gas), and the transaction pays 9,000 execution and
+	// 35,190 state gas for an authorization before its first opcode.
+	addr := "0x00000000000000000000000000000000000000cc"
+	trace := &execution.TraceTransaction{
+		Amsterdam:         true,
+		PrecompilesTraced: true,
+		TopLevelGas:       44190,
+		TopLevelStateGas:  35190,
+		Structlogs: []execution.StructLog{
+			{Op: "PUSH1", Depth: 1, Gas: 200000, GasCost: 3, GasUsed: 3},
+			{Op: "CALL", Depth: 1, Gas: 199997, GasCost: 3000, GasUsed: 3000 + 110020, CallToAddress: &addr},
+			{Op: "SSTORE", Depth: 2, Gas: 190000, GasCost: 12100, GasUsed: 110020, StateGas: 97920},
+			{Op: "STOP", Depth: 1, Gas: 86977},
+		},
+	}
+
+	rows := (&Processor{}).buildCallFrames(trace, forkTx{to: &forkTxSender, authorizations: 1})
+
+	root := getSummaryRow(rows, 0)
+	require.Equal(t, uint64(3+3000+44190), root.Gas)
+	require.Equal(t, uint64(3+3000+110020+44190), root.GasCumulative)
+	require.Equal(t, uint64(35190), *root.StateGas)
+
+	child := getSummaryRow(rows, 1)
+	require.Equal(t, uint64(110020), child.Gas)
+	require.Equal(t, uint64(97920), *child.StateGas)
+
+	sstore := getOpcodeRow(rows, 1, "SSTORE")
+	require.Equal(t, uint64(97920), *sstore.StateGas)
+	require.Equal(t, uint64(1), sstore.ColdAccessCount)
+
+	call := getOpcodeRow(rows, 0, "CALL")
+	require.Equal(t, uint64(3000), call.Gas)
+	require.Equal(t, uint64(0), *call.StateGas)
+	require.Equal(t, uint64(1), call.ColdAccessCount)
+
+	// A transfer that creates its recipient runs no opcodes and still pays for the account.
+	transfer := (&Processor{}).buildCallFrames(&execution.TraceTransaction{
+		Amsterdam: true, TopLevelGas: 183600, TopLevelStateGas: 183600,
+	}, forkTx{to: &execution.Address{0: 0xbb}, value: 1})
+	require.Len(t, transfer, 1)
+	require.Equal(t, uint64(183600), transfer[0].Gas)
+	require.Equal(t, uint64(183600), transfer[0].GasCumulative)
+	require.Equal(t, uint64(183600), *transfer[0].StateGas)
+
+	// Before Amsterdam there is no state gas to report, which is not the same as none used.
+	trace.Amsterdam = false
+	for _, row := range (&Processor{}).buildCallFrames(trace, forkTx{to: &forkTxSender}) {
+		require.Nil(t, row.StateGas)
+	}
 }

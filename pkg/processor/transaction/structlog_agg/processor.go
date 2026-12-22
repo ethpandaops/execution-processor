@@ -330,6 +330,7 @@ func (p *Processor) flushRows(ctx context.Context, rows []insertRow) error {
 			row.Frame.MaxDepth,
 			row.Frame.GasRefund,
 			row.Frame.IntrinsicGas,
+			row.Frame.StateGas,
 			row.Frame.MemWordsSumBefore,
 			row.Frame.MemWordsSumAfter,
 			row.Frame.MemWordsSqSumBefore,
