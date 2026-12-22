@@ -236,7 +236,7 @@ func TestClassifySelfdestruct_Boundaries(t *testing.T) {
 }
 
 func TestClassifyColdAccess_Empty(t *testing.T) {
-	result := ClassifyColdAccess(nil, nil, nil, false)
+	result := ClassifyColdAccess(nil, nil, nil, false, false)
 	assert.Nil(t, result)
 }
 
@@ -259,7 +259,7 @@ func TestClassifyColdAccess_SLOAD(t *testing.T) {
 			}
 			gasSelf := []uint64{tc.gasCost}
 
-			result := ClassifyColdAccess(structlogs, gasSelf, nil, false)
+			result := ClassifyColdAccess(structlogs, gasSelf, nil, false, false)
 			assert.Equal(t, tc.expected, result[0])
 		})
 	}
@@ -286,7 +286,7 @@ func TestClassifyColdAccess_SSTORE(t *testing.T) {
 			}
 			gasSelf := []uint64{tc.gasCost}
 
-			result := ClassifyColdAccess(structlogs, gasSelf, nil, false)
+			result := ClassifyColdAccess(structlogs, gasSelf, nil, false, false)
 			assert.Equal(t, tc.expected, result[0])
 		})
 	}
@@ -301,7 +301,7 @@ func TestClassifyColdAccess_AccountAccess(t *testing.T) {
 				{Op: opcode, GasCost: 100, Depth: 1},
 			}
 
-			result := ClassifyColdAccess(structlogs, []uint64{100}, nil, false)
+			result := ClassifyColdAccess(structlogs, []uint64{100}, nil, false, false)
 			assert.Equal(t, uint64(0), result[0])
 		})
 
@@ -310,7 +310,7 @@ func TestClassifyColdAccess_AccountAccess(t *testing.T) {
 				{Op: opcode, GasCost: 2600, Depth: 1},
 			}
 
-			result := ClassifyColdAccess(structlogs, []uint64{2600}, nil, false)
+			result := ClassifyColdAccess(structlogs, []uint64{2600}, nil, false, false)
 			assert.Equal(t, uint64(1), result[0])
 		})
 	}
@@ -338,7 +338,7 @@ func TestClassifyColdAccess_CALL_EIP7702(t *testing.T) {
 				{Op: "STATICCALL", GasCost: tc.gasSelf, Depth: 1, CallToAddress: &addr},
 			}
 
-			result := ClassifyColdAccess(structlogs, []uint64{tc.gasSelf}, nil, false)
+			result := ClassifyColdAccess(structlogs, []uint64{tc.gasSelf}, nil, false, false)
 			assert.Equal(t, tc.expected, result[0])
 		})
 	}
@@ -368,7 +368,7 @@ func TestClassifyColdAccess_CALL_WithValueTransfer(t *testing.T) {
 				},
 			}
 
-			result := ClassifyColdAccess(structlogs, []uint64{tc.gasSelf}, nil, false)
+			result := ClassifyColdAccess(structlogs, []uint64{tc.gasSelf}, nil, false, false)
 			assert.Equal(t, tc.expected, result[0])
 		})
 	}
@@ -403,7 +403,7 @@ func TestClassifyColdAccess_CALL_NewAccountSubtraction(t *testing.T) {
 				},
 			}
 
-			result := ClassifyColdAccess(structlogs, []uint64{tc.gasSelf}, nil, false)
+			result := ClassifyColdAccess(structlogs, []uint64{tc.gasSelf}, nil, false, false)
 			assert.Equal(t, tc.expected, result[0])
 		})
 	}
@@ -416,7 +416,7 @@ func TestClassifyColdAccess_CALL_Precompile(t *testing.T) {
 		{Op: "CALL", GasCost: 5000, Depth: 1, CallToAddress: &precompileAddr},
 	}
 
-	result := ClassifyColdAccess(structlogs, []uint64{5000}, nil, false)
+	result := ClassifyColdAccess(structlogs, []uint64{5000}, nil, false, false)
 	assert.Equal(t, uint64(0), result[0])
 }
 
@@ -447,7 +447,7 @@ func TestClassifyColdAccess_EXTCODECOPY(t *testing.T) {
 				memExpGas = []uint64{tc.memExp}
 			}
 
-			result := ClassifyColdAccess(structlogs, []uint64{tc.gasSelf}, memExpGas, false)
+			result := ClassifyColdAccess(structlogs, []uint64{tc.gasSelf}, memExpGas, false, false)
 			assert.Equal(t, tc.expected, result[0])
 		})
 	}
@@ -470,7 +470,7 @@ func TestClassifyColdAccess_SELFDESTRUCT(t *testing.T) {
 				{Op: "SELFDESTRUCT", GasCost: tc.gasCost, Depth: 1},
 			}
 
-			result := ClassifyColdAccess(structlogs, []uint64{tc.gasCost}, nil, false)
+			result := ClassifyColdAccess(structlogs, []uint64{tc.gasCost}, nil, false, false)
 			assert.Equal(t, tc.expected, result[0])
 		})
 	}
@@ -486,7 +486,7 @@ func TestClassifyColdAccess_NonAccessOpcodes(t *testing.T) {
 				{Op: opcode, GasCost: 3, Depth: 1},
 			}
 
-			result := ClassifyColdAccess(structlogs, []uint64{3}, nil, false)
+			result := ClassifyColdAccess(structlogs, []uint64{3}, nil, false, false)
 			assert.Equal(t, uint64(0), result[0])
 		})
 	}
@@ -523,7 +523,7 @@ func TestClassifyColdAccess_CALL_RPCValueFallback(t *testing.T) {
 				},
 			}
 
-			result := ClassifyColdAccess(structlogs, []uint64{tc.gasSelf}, nil, false)
+			result := ClassifyColdAccess(structlogs, []uint64{tc.gasSelf}, nil, false, false)
 			assert.Equal(t, tc.expected, result[0])
 		})
 	}
@@ -563,7 +563,7 @@ func TestClassifyColdAccess_EXTCODECOPY_RPCSizeFallback(t *testing.T) {
 				{Op: "EXTCODECOPY", GasCost: tc.gasSelf, Depth: 1, Stack: &stack},
 			}
 
-			result := ClassifyColdAccess(structlogs, []uint64{tc.gasSelf}, nil, false)
+			result := ClassifyColdAccess(structlogs, []uint64{tc.gasSelf}, nil, false, false)
 			assert.Equal(t, tc.expected, result[0])
 		})
 	}
@@ -587,6 +587,60 @@ func TestIsPrecompile_ColdAccess(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.addr, func(t *testing.T) {
 			assert.Equal(t, tc.expected, IsPrecompile(tc.addr))
+		})
+	}
+}
+
+func TestClassifyColdAccess_Amsterdam(t *testing.T) {
+	// EIP-8038 costs, with EIP-8037 state gas in gasSelf (and StateGas) but not in GasCost.
+	addr := testNonPrecompileAddr
+	precompile := &execution.PrecompileCall{Success: true}
+
+	tests := []struct {
+		name     string
+		sl       execution.StructLog
+		gasSelf  uint64
+		memExp   uint64
+		expected uint64
+	}{
+		{"warm SLOAD", execution.StructLog{Op: "SLOAD", GasCost: 100}, 100, 0, 0},
+		{"cold SLOAD", execution.StructLog{Op: "SLOAD", GasCost: 2100}, 2100, 0, 1},
+		{"warm SSTORE without a change", execution.StructLog{Op: "SSTORE", GasCost: 100}, 100, 0, 0},
+		{"cold SSTORE without a change", execution.StructLog{Op: "SSTORE", GasCost: 2100}, 2100, 0, 1},
+		{"warm SSTORE", execution.StructLog{Op: "SSTORE", GasCost: 10100}, 10100, 0, 0},
+		{"cold SSTORE", execution.StructLog{Op: "SSTORE", GasCost: 12100}, 12100, 0, 1},
+		{"warm SSTORE to a new slot", execution.StructLog{Op: "SSTORE", GasCost: 10100, StateGas: 97920}, 108020, 0, 0},
+		{"cold SSTORE to a new slot", execution.StructLog{Op: "SSTORE", GasCost: 12100, StateGas: 97920}, 110020, 0, 1},
+		{"warm BALANCE", execution.StructLog{Op: "BALANCE", GasCost: 100}, 100, 0, 0},
+		{"cold BALANCE", execution.StructLog{Op: "BALANCE", GasCost: 3000}, 3000, 0, 1},
+		{"warm EXTCODESIZE", execution.StructLog{Op: "EXTCODESIZE", GasCost: 200}, 200, 0, 0},
+		{"cold EXTCODESIZE", execution.StructLog{Op: "EXTCODESIZE", GasCost: 3100}, 3100, 0, 1},
+		{"warm EXTCODECOPY of 24 KiB", execution.StructLog{Op: "EXTCODECOPY", ExtCodeCopySize: 24576}, 200 + 2304 + 3456, 3456, 0},
+		{"cold EXTCODECOPY of 24 KiB", execution.StructLog{Op: "EXTCODECOPY", ExtCodeCopySize: 24576}, 3100 + 2304 + 3456, 3456, 1},
+		{"warm SELFDESTRUCT", execution.StructLog{Op: "SELFDESTRUCT", GasCost: 5000}, 5000, 0, 0},
+		{"cold SELFDESTRUCT", execution.StructLog{Op: "SELFDESTRUCT", GasCost: 8000}, 8000, 0, 1},
+		{"warm SELFDESTRUCT to a new account", execution.StructLog{Op: "SELFDESTRUCT", GasCost: 14000, StateGas: 183600}, 197600, 0, 0},
+		{"cold SELFDESTRUCT to a new account", execution.StructLog{Op: "SELFDESTRUCT", GasCost: 17000, StateGas: 183600}, 200600, 0, 1},
+		{"warm call", execution.StructLog{Op: "STATICCALL"}, 100, 0, 0},
+		{"warm call of a warm delegation", execution.StructLog{Op: "STATICCALL"}, 200, 0, 0},
+		{"cold call", execution.StructLog{Op: "DELEGATECALL"}, 3000, 0, 1},
+		{"warm call that expands memory", execution.StructLog{Op: "CALL"}, 100 + 5000, 5000, 0},
+		{"warm call of a cold delegation", execution.StructLog{Op: "CALL"}, 3100, 0, 1},
+		{"cold call of a cold delegation", execution.StructLog{Op: "CALL"}, 6000, 0, 2},
+		{"warm call with value", execution.StructLog{Op: "CALL", CallTransfersValue: true}, 9100, 0, 0},
+		{"cold call with value", execution.StructLog{Op: "CALL", CallTransfersValue: true}, 12000, 0, 1},
+		{"cold call with value of a cold delegation", execution.StructLog{Op: "CALL", CallTransfersValue: true}, 15000, 0, 2},
+		{"warm call that creates an account", execution.StructLog{Op: "CALL", CallTransfersValue: true, StateGas: 183600}, 192700, 0, 0},
+		{"cold call that creates an account", execution.StructLog{Op: "CALL", CallTransfersValue: true, StateGas: 183600}, 195600, 0, 1},
+		{"call of a precompile", execution.StructLog{Op: "STATICCALL", Precompile: precompile}, 6100, 0, 0},
+		{"CREATE", execution.StructLog{Op: "CREATE", GasCost: 12000, StateGas: 183600}, 195600, 0, 0},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.sl.CallToAddress = &addr
+			got := ClassifyColdAccess([]execution.StructLog{tt.sl}, []uint64{tt.gasSelf}, []uint64{tt.memExp}, true, true)
+			assert.Equal(t, []uint64{tt.expected}, got)
 		})
 	}
 }

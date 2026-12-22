@@ -22,6 +22,18 @@ const (
 	wordCopyCost = 3
 )
 
+// Execution gas from Amsterdam (EIP-8038).
+const (
+	amsterdamColdAccountCost = 3000
+
+	// EXTCODESIZE and EXTCODECOPY pay a second warm access for reading the code.
+	amsterdamWarmCodeAccessCost = 200
+
+	// ACCOUNT_WRITE, what a CALL that transfers value pays once its callee has handed back the
+	// 2300 stipend in CALL_VALUE (11300).
+	amsterdamAccountWriteCost = 9000
+)
+
 // ClassifyColdAccess returns per-opcode cold access counts (0, 1, or 2).
 // It uses gas values and memory expansion costs to determine whether each
 // access-list-affected opcode performed a cold or warm access.
@@ -32,7 +44,8 @@ const (
 // in which case memory expansion is assumed to be 0). precompilesTraced says
 // the tracer marked every call into a precompile (StructLog.Precompile), so
 // those calls, not the static address list, decide which targets are
-// precompiles.
+// precompiles. amsterdam selects the prices of the fork the trace ran under
+// (TraceTransaction.Amsterdam).
 //
 // Returns a slice of cold access counts corresponding to each structlog index.
 // Returns nil if structlogs is empty.
@@ -41,6 +54,7 @@ func ClassifyColdAccess(
 	gasSelf []uint64,
 	memExpGas []uint64,
 	precompilesTraced bool,
+	amsterdam bool,
 ) []uint64 {
 	if len(structlogs) == 0 {
 		return nil
@@ -48,8 +62,13 @@ func ClassifyColdAccess(
 
 	coldCounts := make([]uint64, len(structlogs))
 
+	classify := classifyOpcode
+	if amsterdam {
+		classify = classifyAmsterdamOpcode
+	}
+
 	for i := range structlogs {
-		coldCounts[i] = classifyOpcode(&structlogs[i], gasSelf[i], getMemExp(memExpGas, i), precompilesTraced)
+		coldCounts[i] = classify(&structlogs[i], gasSelf[i], getMemExp(memExpGas, i), precompilesTraced)
 	}
 
 	return coldCounts
@@ -79,6 +98,75 @@ func classifyOpcode(sl *execution.StructLog, gasSelf, memExp uint64, precompiles
 	default:
 		return 0
 	}
+}
+
+// classifyAmsterdamOpcode is classifyOpcode for the EIP-8038 prices. Creating state costs state gas
+// on top of them (EIP-8037), which GasCost leaves out and gasSelf includes.
+func classifyAmsterdamOpcode(sl *execution.StructLog, gasSelf, memExp uint64, precompilesTraced bool) uint64 {
+	cold := false
+
+	switch sl.Op {
+	case "SLOAD", "BALANCE", "EXTCODEHASH":
+		cold = sl.GasCost > warmAccessCost
+
+	case "EXTCODESIZE":
+		cold = sl.GasCost > amsterdamWarmCodeAccessCost
+
+	case "SSTORE":
+		// The access alone, or with STORAGE_WRITE (10000). Warm: 100, 10100.
+		cold = sl.GasCost == 2100 || sl.GasCost == 12100
+
+	case "SELFDESTRUCT":
+		// 5000 plus the access, or with ACCOUNT_WRITE (9000). Warm: 5000, 14000.
+		cold = sl.GasCost == 8000 || sl.GasCost == 17000
+
+	case "EXTCODECOPY":
+		copyCost := (uint64(extCodeCopySize(sl)) + 31) / 32 * wordCopyCost
+		cold = gasSelf >= memExp+copyCost+amsterdamColdAccountCost
+
+	case OpcodeCALL, OpcodeSTATICCALL, OpcodeDELEGATECALL, OpcodeCALLCODE:
+		return classifyAmsterdamCall(sl, gasSelf, memExp, precompilesTraced)
+	}
+
+	if cold {
+		return 1
+	}
+
+	return 0
+}
+
+// classifyAmsterdamCall counts the cold accesses of a CALL-family opcode: its target, and the code an
+// EIP-7702 target delegates to. Each costs 100 warm or 3000 cold.
+func classifyAmsterdamCall(sl *execution.StructLog, gasSelf, memExp uint64, precompilesTraced bool) uint64 {
+	if callsPrecompile(sl, precompilesTraced) {
+		return 0
+	}
+
+	other := sl.StateGas + memExp
+	if (sl.Op == OpcodeCALL || sl.Op == OpcodeCALLCODE) && callHasValue(sl) {
+		other += amsterdamAccountWriteCost
+	}
+
+	switch {
+	case gasSelf >= other+2*amsterdamColdAccountCost:
+		return 2
+	case gasSelf >= other+amsterdamColdAccountCost:
+		return 1
+	default:
+		return 0
+	}
+}
+
+// callsPrecompile reports whether a CALL-family opcode calls a precompile. Those are always warm
+// (EIP-2929 pre-warms them in the access list before execution begins). Only the active fork's
+// precompiles are pre-warmed, so a traced call to an address that is not one yet (0x100 before
+// Osaka) is classified like any other account.
+func callsPrecompile(sl *execution.StructLog, precompilesTraced bool) bool {
+	if precompilesTraced {
+		return sl.Precompile != nil
+	}
+
+	return sl.CallToAddress != nil && IsPrecompile(*sl.CallToAddress)
 }
 
 // classifySload: cold if GasCost > 100 (warm access cost).
@@ -175,15 +263,7 @@ func classifyCall(sl *execution.StructLog, gasSelf, memExp uint64, precompilesTr
 		}
 	}
 
-	// Precompile targets are always warm (EIP-2929 pre-warms them in the
-	// access list before execution begins). Only the active fork's precompiles
-	// are pre-warmed, so a traced call to an address that is not one yet
-	// (0x100 before Osaka) is classified like any other account.
-	if precompilesTraced {
-		if sl.Precompile != nil {
-			return 0
-		}
-	} else if sl.CallToAddress != nil && IsPrecompile(*sl.CallToAddress) {
+	if callsPrecompile(sl, precompilesTraced) {
 		return 0
 	}
 

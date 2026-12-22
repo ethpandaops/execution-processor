@@ -21,6 +21,19 @@ type TraceTransaction struct {
 	// active fork, set by a tracer that traces precompiles. Such a transaction runs no opcodes.
 	RootPrecompile *PrecompileCall `json:"rootPrecompile,omitempty"`
 
+	// Amsterdam is set by a tracer that ran the transaction under Amsterdam (Glamsterdam) rules and
+	// so reports its state gas (EIP-8037). It decides which fork's gas prices the trace is read with.
+	Amsterdam bool `json:"amsterdam,omitempty"`
+
+	// TopLevelGas is what an Amsterdam transaction pays on top of its intrinsic gas outside any
+	// opcode: its authorizations, the account it creates, loading a delegated recipient's code,
+	// the code deposit of a contract creation, and a precompile it is sent straight to. It includes
+	// TopLevelStateGas and leaves out charges the transaction got back by failing.
+	TopLevelGas uint64 `json:"topLevelGas,omitempty"`
+
+	// TopLevelStateGas is the state gas (EIP-8037) in TopLevelGas.
+	TopLevelStateGas uint64 `json:"topLevelStateGas,omitempty"`
+
 	Structlogs []StructLog
 }
 
@@ -113,6 +126,10 @@ type StructLog struct {
 	// In embedded mode: pre-computed by tracer using gas difference to next opcode.
 	// In RPC mode: computed post-hoc by ComputeGasUsed(), this field will be 0.
 	GasUsed uint64 `json:"gasUsed,omitempty"`
+
+	// StateGas is the part of GasUsed this opcode itself paid in state gas (EIP-8037), without its
+	// child frames'. GasCost never holds it. Set by a tracer that sets TraceTransaction.Amsterdam.
+	StateGas uint64 `json:"stateGas,omitempty"`
 
 	// Depth is the call stack depth (1 = top-level, increases with CALL/CREATE).
 	Depth uint64 `json:"depth"`

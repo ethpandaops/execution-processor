@@ -280,14 +280,36 @@ The `structlog_agg` processor aggregates per-opcode structlog data into call fra
 
 ### Intrinsic Gas
 
-The root summary row's `intrinsic_gas` is computed from the transaction alone: 21000 (53000 for a contract creation), 4 gas per zero and 16 per nonzero calldata byte, 2 per initcode word for a creation (EIP-3860), 2400 per access list address and 1900 per storage key (EIP-2930), and 25000 per EIP-7702 authorization. With the root row's `gas_cumulative` and `gas_refund`, the receipt's gas used is:
+The root summary row's `intrinsic_gas` is computed from the transaction alone, at the prices of the fork its block runs under:
+
+| Charge | Before Amsterdam | From Amsterdam (Glamsterdam) |
+|--------|------------------|------------------------------|
+| Every transaction | 21000 | 12000 (EIP-2780) |
+| Contract creation | +32000 | +12000 (EIP-8038) |
+| Call to an account other than the sender | 0 | +3000, and +6000 more if it sends value (EIP-2780) |
+| Calldata, per zero / nonzero byte | 4 / 16 | 4 / 16 |
+| Initcode of a creation, per word (EIP-3860) | 2 | 2 |
+| Access list, per address / storage key | 2400 / 1900 (EIP-2930) | 4180 / 4048 (EIP-8038, EIP-7981) |
+| EIP-7702 authorization | 25000 | 7816 (EIP-8037) |
+
+With the root row's `gas_cumulative` and `gas_refund`, the receipt's gas used is:
 
 ```
 used        = intrinsic_gas + gas_cumulative
-receipt_gas = max(used - min(gas_refund, used / 5), 21000 + 10 * (zero_bytes + 4 * nonzero_bytes))
+receipt_gas = max(used - min(gas_refund, used / 5), floor)
 ```
 
-The second term of `max` is the EIP-7623 calldata floor. A top-level contract creation also pays its code deposit, 200 gas per deployed byte, which no opcode accounts for. A transaction that halts exceptionally (out of gas, invalid opcode) burns its remaining gas, which `gas_cumulative` also leaves out. Earlier versions derived `intrinsic_gas` from the trace's gas used, which made it too high by the refund on embedded (erigone) traces.
+The calldata floor is `21000 + 10 * (zero_bytes + 4 * nonzero_bytes)` before Amsterdam (EIP-7623). From Amsterdam it is the first three rows of the table plus 64 per byte of calldata and of the access list, 20 bytes per address and 32 per storage key (EIP-7976, EIP-7981).
+
+A transaction that halts exceptionally (out of gas, invalid opcode) burns its remaining gas, which `gas_cumulative` leaves out. Before Amsterdam it also leaves out the code deposit of a top-level contract creation, 200 gas per deployed byte. Earlier versions derived `intrinsic_gas` from the trace's gas used, which made it too high by the refund on embedded (erigone) traces.
+
+### State Gas
+
+From Amsterdam, creating state costs state gas on top of execution gas (EIP-8037). `state_gas` is the part of a row's `gas` that is state gas, so execution gas is `gas - state_gas`. It is NULL before Amsterdam.
+
+An Amsterdam transaction also pays for things outside its opcodes: its EIP-7702 authorizations, the account it creates, loading a delegated recipient's code, the code deposit of a contract creation, and a precompile it is sent straight to. The root summary row's `gas`, `gas_cumulative` and `state_gas` include them, so its `gas` can be more than the sum of its per-opcode rows, and a plain transfer that creates its recipient has 183600 in all three.
+
+Only erigone's tracer reports state gas and which fork it ran. A processor tracing over RPC leaves `state_gas` NULL and prices every block as before Amsterdam. The table needs xatu's migration adding the column before this version writes to it.
 
 ### Precompile Calls
 
@@ -317,7 +339,7 @@ The aggregator computes building-block columns that enable downstream SQL to dec
 | `memory_words_sum_after` | SUM(ceil(memory_bytes/32)) after each opcode |
 | `memory_words_sq_sum_before` | SUM(words_before^2) for quadratic cost extraction |
 | `memory_words_sq_sum_after` | SUM(words_after^2) for quadratic cost extraction |
-| `cold_access_count` | Number of cold storage/account accesses (EIP-2929) |
+| `cold_access_count` | Number of cold storage/account accesses (EIP-2929, EIP-8038) |
 
 These columns are computed by two functions in the `structlog` package:
 
