@@ -1020,7 +1020,7 @@ func (m *Manager) monitorQueues(ctx context.Context) {
 			info, err := m.asynqInspector.GetQueueInfo(queue.Name)
 			if err != nil {
 				// Queue doesn't exist yet (no tasks enqueued) - this is normal for reprocess queue
-				if strings.Contains(err.Error(), "NOT_FOUND") || strings.Contains(err.Error(), "does not exist") {
+				if isQueueNotFound(err) {
 					m.log.WithFields(logrus.Fields{
 						"processor": name,
 						"queue":     queue.Name,
@@ -1208,24 +1208,11 @@ func (m *Manager) shouldSkipBlockProcessing(ctx context.Context, name string) (b
 	skipReasons := []string{}
 	shouldSkip := false
 
-	var queuesToCheck []string
-	if m.config.Mode == tracker.FORWARDS_MODE {
-		queuesToCheck = []string{
-			tracker.PrefixedProcessForwardsQueue(name, m.redisPrefix),
-			tracker.PrefixedProcessReprocessForwardsQueue(name, m.redisPrefix),
-		}
-	} else {
-		queuesToCheck = []string{
-			tracker.PrefixedProcessBackwardsQueue(name, m.redisPrefix),
-			tracker.PrefixedProcessReprocessBackwardsQueue(name, m.redisPrefix),
-		}
-	}
-
-	for _, queueName := range queuesToCheck {
+	for _, queueName := range m.modeQueues(name) {
 		info, err := m.asynqInspector.GetQueueInfo(queueName)
 		if err != nil {
 			// Queue doesn't exist yet (no tasks enqueued) - this is normal for reprocess queue
-			if strings.Contains(err.Error(), "NOT_FOUND") || strings.Contains(err.Error(), "does not exist") {
+			if isQueueNotFound(err) {
 				m.log.WithFields(logrus.Fields{
 					"processor": name,
 					"queue":     queueName,
@@ -1276,6 +1263,47 @@ func (m *Manager) shouldSkipBlockProcessing(ctx context.Context, name string) (b
 	}
 
 	return shouldSkip, strings.Join(skipReasons, ", ")
+}
+
+// isQueueNotFound reports whether a queue lookup failed because nothing was ever enqueued to the queue.
+// GetQueueInfo doesn't wrap asynq.ErrQueueNotFound, so its message is all there is to go by.
+func isQueueNotFound(err error) bool {
+	return strings.Contains(err.Error(), "NOT_FOUND") || strings.Contains(err.Error(), "does not exist")
+}
+
+// modeQueues returns the named processor's process and reprocess queues for the current processing mode.
+func (m *Manager) modeQueues(processorName string) []string {
+	if m.config.Mode == tracker.BACKWARDS_MODE {
+		return []string{
+			tracker.PrefixedProcessBackwardsQueue(processorName, m.redisPrefix),
+			tracker.PrefixedProcessReprocessBackwardsQueue(processorName, m.redisPrefix),
+		}
+	}
+
+	return []string{
+		tracker.PrefixedProcessForwardsQueue(processorName, m.redisPrefix),
+		tracker.PrefixedProcessReprocessForwardsQueue(processorName, m.redisPrefix),
+	}
+}
+
+// longestQueueWait returns how long the oldest waiting task in a processor's queues has been queued.
+func (m *Manager) longestQueueWait(processorName string) (time.Duration, error) {
+	var longest time.Duration
+
+	for _, queueName := range m.modeQueues(processorName) {
+		info, err := m.asynqInspector.GetQueueInfo(queueName)
+		if err != nil && isQueueNotFound(err) {
+			continue
+		}
+
+		if err != nil {
+			return 0, fmt.Errorf("failed to get info of queue %s: %w", queueName, err)
+		}
+
+		longest = max(longest, info.Latency)
+	}
+
+	return longest, nil
 }
 
 // GetQueueName returns the named processor's process queue for the current processing mode.
@@ -1406,7 +1434,14 @@ func (m *Manager) checkStaleBlocks(ctx context.Context, processorName string, pr
 		return
 	}
 
-	staleBlocks, err := completionTracker.GetStaleBlocks(ctx, m.network.Name, processorName, m.config.Mode)
+	queueWait, err := m.longestQueueWait(processorName)
+	if err != nil {
+		m.log.WithError(err).WithField("processor", processorName).Warn("Failed to read queue wait, skipping stale block check")
+
+		return
+	}
+
+	staleBlocks, err := completionTracker.GetStaleBlocks(ctx, m.network.Name, processorName, m.config.Mode, queueWait)
 	if err != nil {
 		m.log.WithError(err).WithField("processor", processorName).Warn("Failed to get stale blocks")
 

@@ -373,7 +373,7 @@ func TestBlockCompletionTracker_GetStaleBlocks_SortedSet(t *testing.T) {
 			BlockCompletionTrackerConfig{StaleThreshold: 100 * time.Millisecond},
 		)
 
-		staleBlocks, err := tracker.GetStaleBlocks(ctx, network, processor, mode)
+		staleBlocks, err := tracker.GetStaleBlocks(ctx, network, processor, mode, 0)
 		require.NoError(t, err)
 		assert.Empty(t, staleBlocks)
 	})
@@ -408,7 +408,7 @@ func TestBlockCompletionTracker_GetStaleBlocks_SortedSet(t *testing.T) {
 		err = client.ZAdd(ctx, pendingKey, redis.Z{Score: newTimestamp, Member: "201"}).Err()
 		require.NoError(t, err)
 
-		staleBlocks, err := tracker.GetStaleBlocks(ctx, network, processor, mode)
+		staleBlocks, err := tracker.GetStaleBlocks(ctx, network, processor, mode, 0)
 		require.NoError(t, err)
 
 		assert.Len(t, staleBlocks, 1)
@@ -438,7 +438,7 @@ func TestBlockCompletionTracker_GetStaleBlocks_SortedSet(t *testing.T) {
 		require.NoError(t, err)
 
 		// Initially not stale (we just registered it, well within 1 second)
-		staleBlocks, err := tracker.GetStaleBlocks(ctx, network, processor, mode)
+		staleBlocks, err := tracker.GetStaleBlocks(ctx, network, processor, mode, 0)
 		require.NoError(t, err)
 		assert.NotContains(t, staleBlocks, blockNum, "block should not be stale immediately after registration")
 
@@ -446,10 +446,45 @@ func TestBlockCompletionTracker_GetStaleBlocks_SortedSet(t *testing.T) {
 		time.Sleep(staleThreshold + 100*time.Millisecond)
 
 		// Now stale
-		staleBlocks, err = tracker.GetStaleBlocks(ctx, network, processor, mode)
+		staleBlocks, err = tracker.GetStaleBlocks(ctx, network, processor, mode, 0)
 		require.NoError(t, err)
 		assert.Contains(t, staleBlocks, blockNum, "block should be stale after threshold")
 	})
+}
+
+// TestBlockCompletesAfterLongQueueWait checks a block whose tasks waited for hours still completes, and isn't stale while its tasks are finishing.
+func TestBlockCompletesAfterLongQueueWait(t *testing.T) {
+	ctx := context.Background()
+	mr := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+
+	defer client.Close()
+
+	tracker := NewBlockCompletionTracker(
+		client, "", logrus.New(), &mockStateProviderForTracker{},
+		BlockCompletionTrackerConfig{StaleThreshold: time.Minute},
+	)
+
+	const block = uint64(100)
+
+	require.NoError(t, tracker.RegisterBlock(ctx, block, 2, testNetwork, testProcessor, FORWARDS_MODE, "queue"))
+
+	mr.FastForward(3 * time.Hour)
+	require.NoError(t, client.ZAdd(ctx, tracker.pendingBlocksKey(testNetwork, testProcessor, FORWARDS_MODE), redis.Z{
+		Score: float64(time.Now().Add(-3 * time.Hour).Unix()), Member: block,
+	}).Err())
+
+	complete, err := tracker.TrackTaskCompletion(ctx, "first", block, testNetwork, testProcessor, FORWARDS_MODE)
+	require.NoError(t, err)
+	require.False(t, complete)
+
+	stale, err := tracker.GetStaleBlocks(ctx, testNetwork, testProcessor, FORWARDS_MODE, 0)
+	require.NoError(t, err)
+	require.Empty(t, stale, "a task just finished, so the block is making progress")
+
+	complete, err = tracker.TrackTaskCompletion(ctx, "second", block, testNetwork, testProcessor, FORWARDS_MODE)
+	require.NoError(t, err)
+	require.True(t, complete)
 }
 
 func TestBlockCompletionTracker_TrackTaskCompletion_LuaScript(t *testing.T) {
@@ -557,7 +592,7 @@ func TestBlockCompletionTracker_ClearStaleBlocks_Bulk(t *testing.T) {
 		time.Sleep(staleThreshold + 50*time.Millisecond)
 
 		// Verify blocks are stale
-		staleBlocks, err := tracker.GetStaleBlocks(ctx, network, processor, mode)
+		staleBlocks, err := tracker.GetStaleBlocks(ctx, network, processor, mode, 0)
 		require.NoError(t, err)
 		assert.Len(t, staleBlocks, 5)
 
@@ -567,7 +602,7 @@ func TestBlockCompletionTracker_ClearStaleBlocks_Bulk(t *testing.T) {
 		assert.Equal(t, 5, cleared)
 
 		// Verify blocks are cleared
-		staleBlocks, err = tracker.GetStaleBlocks(ctx, network, processor, mode)
+		staleBlocks, err = tracker.GetStaleBlocks(ctx, network, processor, mode, 0)
 		require.NoError(t, err)
 		assert.Empty(t, staleBlocks)
 

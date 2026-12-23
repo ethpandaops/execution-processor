@@ -2,6 +2,8 @@ package processor
 
 import (
 	"context"
+	"fmt"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -192,14 +194,14 @@ func TestQueueChecksReuseRedisConnection(t *testing.T) {
 	require.Equal(t, connections, mr.TotalConnectionCount())
 }
 
-// TestStaleThresholdComesFromConfig checks stale detection clears each processor's blocks after the configured staleThreshold, not the 5m default.
-func TestStaleThresholdComesFromConfig(t *testing.T) {
-	t.Parallel()
+// staleTestProcessors returns the config that enables each processor, by name.
+func staleTestProcessors(t *testing.T) map[string]func(*Config) {
+	t.Helper()
 
 	clickhouseConfig := clickhouse.Config{Addr: "127.0.0.1:1"}
 	cryoTempDir := t.TempDir()
 
-	for name, enable := range map[string]func(*Config){
+	return map[string]func(*Config){
 		transaction_structlog.ProcessorName: func(c *Config) {
 			c.TransactionStructlog = transaction_structlog.Config{Enabled: true, Table: "t", Config: clickhouseConfig}
 		},
@@ -217,21 +219,37 @@ func TestStaleThresholdComesFromConfig(t *testing.T) {
 				Groups:  []cryo.GroupConfig{{Name: "blocks", Enabled: true, Datatypes: []string{"blocks"}}},
 			}
 		},
-	} {
+	}
+}
+
+// newStaleTestManager creates a manager with one processor and stale detection after threshold.
+func newStaleTestManager(t *testing.T, name string, enable func(*Config), threshold time.Duration) (*Manager, tracker.BlockProcessor) {
+	t.Helper()
+
+	m, _ := newLoopTestManager(t, map[string]tracker.BlockProcessor{})
+	m.config.StaleBlockDetection = StaleBlockDetectionConfig{Enabled: true, StaleThreshold: threshold, CheckInterval: time.Hour}
+	enable(m.config)
+
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	require.ErrorIs(t, m.initializeProcessors(cancelled), context.Canceled, "the processor cannot reach ClickHouse and the context is cancelled, so initialization stops after creating it")
+
+	processor := m.processors[name]
+	require.NotNil(t, processor)
+
+	return m, processor
+}
+
+// TestStaleThresholdComesFromConfig checks stale detection clears each processor's blocks after the configured staleThreshold, not the 5m default.
+func TestStaleThresholdComesFromConfig(t *testing.T) {
+	t.Parallel()
+
+	for name, enable := range staleTestProcessors(t) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			m, _ := newLoopTestManager(t, map[string]tracker.BlockProcessor{})
-			m.config.StaleBlockDetection = StaleBlockDetectionConfig{Enabled: true, StaleThreshold: time.Second, CheckInterval: time.Hour}
-			enable(m.config)
-
-			cancelled, cancel := context.WithCancel(context.Background())
-			cancel()
-
-			require.ErrorIs(t, m.initializeProcessors(cancelled), context.Canceled, "the processor cannot reach ClickHouse and the context is cancelled, so initialization stops after creating it")
-
-			processor := m.processors[name]
-			require.NotNil(t, processor)
+			m, processor := newStaleTestManager(t, name, enable, time.Second)
 
 			ctx := context.Background()
 			completion := processor.GetCompletionTracker()
@@ -245,6 +263,61 @@ func TestStaleThresholdComesFromConfig(t *testing.T) {
 
 				return err == nil && !tracked
 			}, 10*time.Second, 100*time.Millisecond, "block was not cleared as stale")
+		})
+	}
+}
+
+// TestBlockIsNotStaleUntilItsTasksStopMakingProgress checks a block keeps its tracking while its task waits in a full
+// queue and after the task starts, and loses it once the task has run for the threshold without finishing.
+func TestBlockIsNotStaleUntilItsTasksStopMakingProgress(t *testing.T) {
+	t.Parallel()
+
+	const (
+		block     = 100
+		threshold = 3 * time.Second
+	)
+
+	for name, enable := range staleTestProcessors(t) {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			m, processor := newStaleTestManager(t, name, enable, threshold)
+
+			ctx := context.Background()
+			completion := processor.GetCompletionTracker()
+			queue := tracker.PrefixedProcessForwardsQueue(name, m.redisPrefix)
+
+			client := asynq.NewClient(redisconn.ConnOpt(m.redisClient))
+			defer client.Close()
+
+			_, err := client.Enqueue(asynq.NewTask("trace", nil), asynq.Queue(queue))
+			require.NoError(t, err)
+
+			require.NoError(t, completion.RegisterBlock(ctx, block, 1, m.network.Name, name, m.config.Mode, queue))
+
+			tracked := func() bool {
+				m.checkStaleBlocks(ctx, name, processor)
+
+				has, trackErr := completion.HasBlockTracking(ctx, block, m.network.Name, name, m.config.Mode)
+				require.NoError(t, trackErr)
+
+				return has
+			}
+
+			require.Never(t, func() bool { return !tracked() }, threshold+2*time.Second, 200*time.Millisecond, "the block's task is still queued")
+
+			_, err = m.asynqInspector.DeleteAllPendingTasks(queue)
+			require.NoError(t, err)
+
+			for taskType, handler := range processor.GetHandlers() {
+				if strings.HasSuffix(taskType, "forwards") {
+					payload := fmt.Sprintf(`{"block_number":%d,"network_name":%q,"processing_mode":%q}`, block, m.network.Name, m.config.Mode)
+					require.Error(t, handler(ctx, asynq.NewTask(taskType, []byte(payload))), "there is no node, so the task starts and doesn't finish")
+				}
+			}
+
+			require.True(t, tracked(), "the block's task has only just started")
+			require.Eventually(t, func() bool { return !tracked() }, 10*time.Second, 100*time.Millisecond, "the task never finished")
 		})
 	}
 }
