@@ -124,7 +124,7 @@ func (t *BlockCompletionTracker) metaKey(network, processor, mode string, blockN
 }
 
 // pendingBlocksKey returns the key for the sorted set of pending blocks.
-// The sorted set uses the time a block was enqueued or last completed a task as scores for O(log N) stale detection.
+// The sorted set uses the time a block was enqueued, or last started or completed a task, as scores for O(log N) stale detection.
 func (t *BlockCompletionTracker) pendingBlocksKey(network, processor, mode string) string {
 	if t.prefix == "" {
 		return fmt.Sprintf("pending_blocks:%s:%s:%s", processor, network, mode)
@@ -179,6 +179,23 @@ func (t *BlockCompletionTracker) RegisterBlock(
 	}).Debug("Registered block for completion tracking")
 
 	return nil
+}
+
+// TrackTaskStart restarts a block's stale clock as one of its tasks leaves the queue. From then on the queue's wait no
+// longer covers the task, and the block may have been enqueued hours ago.
+func (t *BlockCompletionTracker) TrackTaskStart(ctx context.Context, blockNum uint64, network, processor, mode string) {
+	err := t.redis.ZAddXX(ctx, t.pendingBlocksKey(network, processor, mode), redis.Z{
+		Score:  float64(time.Now().Unix()),
+		Member: blockNum,
+	}).Err()
+	if err != nil {
+		t.log.WithError(err).WithFields(logrus.Fields{
+			"block_number": blockNum,
+			"network":      network,
+			"processor":    processor,
+			"mode":         mode,
+		}).Warn("Failed to track task start, the block can be cleared as stale while the task runs")
+	}
 }
 
 // TrackTaskCompletion records a task completion and checks if block is done.

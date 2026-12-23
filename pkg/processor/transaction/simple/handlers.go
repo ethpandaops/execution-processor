@@ -91,6 +91,8 @@ func (p *Processor) handleProcessTask(ctx context.Context, task *asynq.Task) err
 
 	blockNumber := &payload.BlockNumber
 
+	p.completionTracker.TrackTaskStart(ctx, blockNumber.Uint64(), p.network.Name, p.Name(), payload.ProcessingMode)
+
 	p.log.WithField("block", blockNumber.Uint64()).Debug("Processing block")
 
 	// Get block

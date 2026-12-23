@@ -45,6 +45,8 @@ func (p *Processor) handleProcessTask(ctx context.Context, task *asynq.Task) err
 
 	blockNumber := payload.BlockNumber.Uint64()
 
+	p.completionTracker.TrackTaskStart(ctx, blockNumber, p.network.Name, p.name, payload.ProcessingMode)
+
 	if blockNumber < p.group.MinBlock {
 		p.log.WithFields(logrus.Fields{
 			"block_number": blockNumber,

@@ -28,6 +28,8 @@ func (p *Processor) handleProcessForwardsTask(ctx context.Context, task *asynq.T
 		return fmt.Errorf("failed to unmarshal process payload: %w", err)
 	}
 
+	p.completionTracker.TrackTaskStart(ctx, payload.BlockNumber.Uint64(), p.network.Name, p.Name(), tracker.FORWARDS_MODE)
+
 	// Get healthy execution node
 	node := p.pool.GetHealthyExecutionNode()
 	if node == nil {
@@ -106,6 +108,8 @@ func (p *Processor) handleProcessBackwardsTask(ctx context.Context, task *asynq.
 
 		return fmt.Errorf("failed to unmarshal process payload: %w", err)
 	}
+
+	p.completionTracker.TrackTaskStart(ctx, payload.BlockNumber.Uint64(), p.network.Name, p.Name(), tracker.BACKWARDS_MODE)
 
 	// Get healthy execution node
 	node := p.pool.GetHealthyExecutionNode()
