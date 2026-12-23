@@ -249,6 +249,56 @@ func TestStaleThresholdComesFromConfig(t *testing.T) {
 	}
 }
 
+// TestBlockWaitingInFullQueueKeepsTracking checks a block whose tasks still wait behind older ones is not stale, and is once they started and made no progress.
+func TestBlockWaitingInFullQueueKeepsTracking(t *testing.T) {
+	t.Parallel()
+
+	const (
+		name  = transaction_structlog_agg.ProcessorName
+		block = 100
+	)
+
+	m, _ := newLoopTestManager(t, map[string]tracker.BlockProcessor{})
+	m.config.StaleBlockDetection = StaleBlockDetectionConfig{Enabled: true, StaleThreshold: time.Second, CheckInterval: time.Hour}
+	m.config.TransactionStructlogAgg = transaction_structlog_agg.Config{Enabled: true, Table: "t", Config: clickhouse.Config{Addr: "127.0.0.1:1"}}
+
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	require.ErrorIs(t, m.initializeProcessors(cancelled), context.Canceled)
+
+	ctx := context.Background()
+	processor := m.processors[name]
+	completion := processor.GetCompletionTracker()
+	queue := tracker.PrefixedProcessForwardsQueue(name, m.redisPrefix)
+
+	client := asynq.NewClient(redisconn.ConnOpt(m.redisClient))
+	defer client.Close()
+
+	for _, id := range []string{"older block", "this block"} {
+		_, err := client.Enqueue(asynq.NewTask("trace", nil), asynq.Queue(queue), asynq.TaskID(id))
+		require.NoError(t, err)
+	}
+
+	require.NoError(t, completion.RegisterBlock(ctx, block, 1, m.network.Name, name, m.config.Mode, queue))
+
+	tracked := func() bool {
+		m.checkStaleBlocks(ctx, name, processor)
+
+		has, err := completion.HasBlockTracking(ctx, block, m.network.Name, name, m.config.Mode)
+		require.NoError(t, err)
+
+		return has
+	}
+
+	require.Never(t, func() bool { return !tracked() }, 3*time.Second, 200*time.Millisecond, "the block's task is still queued")
+
+	_, err := m.asynqInspector.DeleteAllPendingTasks(queue)
+	require.NoError(t, err)
+
+	require.Eventually(t, func() bool { return !tracked() }, 10*time.Second, 100*time.Millisecond, "no task of the block is left to wait for")
+}
+
 // TestLeadershipGainedDuringStopStartsNoProcessing checks a node that becomes leader once Stop has begun starts no processing loop, since Stop would never end it.
 func TestLeadershipGainedDuringStopStartsNoProcessing(t *testing.T) {
 	processor := &countingProcessor{}

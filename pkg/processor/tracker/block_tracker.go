@@ -12,26 +12,31 @@ import (
 
 // Default configuration values for BlockCompletionTracker.
 const (
-	// DefaultBlockMetaTTL is the default TTL for block tracking keys.
-	DefaultBlockMetaTTL = 30 * time.Minute
+	// DefaultBlockMetaTTL is the default TTL for block tracking keys. It outlasts any wait in a full queue, since a
+	// block whose keys expire can no longer complete. Completed and stale blocks delete their keys themselves.
+	DefaultBlockMetaTTL = 24 * time.Hour
 
 	// DefaultStaleThreshold is the default time after which a block is considered stale.
 	DefaultStaleThreshold = 5 * time.Minute
 )
 
 // trackTaskCompletionScript is a Lua script for atomic task completion tracking.
-// It adds a task to the completed set and returns both the completed count and expected count
-// in a single round trip, ensuring atomicity.
+// It adds a task to the completed set, restarts the block's stale clock and returns both the completed count
+// and expected count in a single round trip, ensuring atomicity.
 //
 //nolint:gochecknoglobals // Lua scripts are safely shared across goroutines
 var trackTaskCompletionScript = redis.NewScript(`
 local completedKey = KEYS[1]
 local expectedKey = KEYS[2]
+local pendingKey = KEYS[3]
 local taskID = ARGV[1]
 local ttlSeconds = tonumber(ARGV[2])
+local now = tonumber(ARGV[3])
+local blockNum = ARGV[4]
 
 redis.call('SADD', completedKey, taskID)
 redis.call('EXPIRE', completedKey, ttlSeconds)
+redis.call('ZADD', pendingKey, 'XX', now, blockNum)
 
 local completedCount = redis.call('SCARD', completedKey)
 local expectedStr = redis.call('GET', expectedKey)
@@ -119,7 +124,7 @@ func (t *BlockCompletionTracker) metaKey(network, processor, mode string, blockN
 }
 
 // pendingBlocksKey returns the key for the sorted set of pending blocks.
-// The sorted set uses enqueue timestamps as scores for O(log N) stale detection.
+// The sorted set uses the time a block was enqueued or last completed a task as scores for O(log N) stale detection.
 func (t *BlockCompletionTracker) pendingBlocksKey(network, processor, mode string) string {
 	if t.prefix == "" {
 		return fmt.Sprintf("pending_blocks:%s:%s:%s", processor, network, mode)
@@ -187,11 +192,12 @@ func (t *BlockCompletionTracker) TrackTaskCompletion(
 ) (bool, error) {
 	completedKey := t.completedKey(network, processor, mode, blockNum)
 	expectedKey := t.expectedKey(network, processor, mode, blockNum)
+	pendingKey := t.pendingBlocksKey(network, processor, mode)
 
 	// Execute Lua script for atomic task completion tracking
 	result, err := trackTaskCompletionScript.Run(ctx, t.redis,
-		[]string{completedKey, expectedKey},
-		taskID, int(DefaultBlockMetaTTL.Seconds()),
+		[]string{completedKey, expectedKey, pendingKey},
+		taskID, int(DefaultBlockMetaTTL.Seconds()), time.Now().Unix(), blockNum,
 	).Slice()
 	if err != nil {
 		return false, fmt.Errorf("failed to track task completion: %w", err)
@@ -301,14 +307,17 @@ func (t *BlockCompletionTracker) MarkBlockComplete(
 	return nil
 }
 
-// GetStaleBlocks returns blocks that have been processing longer than the stale threshold.
+// GetStaleBlocks returns blocks that have made no progress for longer than the stale threshold. queueWait is how long
+// the oldest waiting task has been queued: tasks of a block enqueued since then can still be waiting for a worker,
+// so that time doesn't count.
 // Uses ZRANGEBYSCORE on the pending blocks sorted set for O(log N + M) complexity.
 func (t *BlockCompletionTracker) GetStaleBlocks(
 	ctx context.Context,
 	network, processor, mode string,
+	queueWait time.Duration,
 ) ([]uint64, error) {
 	pendingKey := t.pendingBlocksKey(network, processor, mode)
-	staleThreshold := time.Now().Add(-t.config.StaleThreshold).Unix()
+	staleThreshold := time.Now().Add(-t.config.StaleThreshold - queueWait).Unix()
 
 	members, err := t.redis.ZRangeByScore(ctx, pendingKey, &redis.ZRangeBy{
 		Min: "-inf",
@@ -341,7 +350,7 @@ func (t *BlockCompletionTracker) ClearStaleBlocks(
 	ctx context.Context,
 	network, processor, mode string,
 ) (int, error) {
-	staleBlocks, err := t.GetStaleBlocks(ctx, network, processor, mode)
+	staleBlocks, err := t.GetStaleBlocks(ctx, network, processor, mode, 0)
 	if err != nil {
 		return 0, fmt.Errorf("failed to get stale blocks: %w", err)
 	}
